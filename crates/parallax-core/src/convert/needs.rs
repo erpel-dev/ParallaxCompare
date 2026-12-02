@@ -116,18 +116,28 @@ pub fn rst_has_needs(text: &str) -> bool {
 
 /// The needs and `needextend`s of a reST text.
 pub fn parse_rst(text: &str) -> (Vec<Need>, Vec<Extension>) {
+    let (needs, extensions, _) = parse_rst_with_rest(text);
+    (needs, extensions)
+}
+
+/// The needs and `needextend`s of a reST text, and the text outside them: the
+/// document with every need and `needextend` block left out, reflowed.
+fn parse_rst_with_rest(text: &str) -> (Vec<Need>, Vec<Extension>, String) {
     let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
     let mut needs = Vec::new();
     let mut extensions = Vec::new();
-    collect(&lines, None, &mut needs, &mut extensions);
+    let rest = collect(&lines, None, &mut needs, &mut extensions);
     needs.sort_by_key(Need::sort_key);
     extensions.sort_by(|a, b| a.filter.cmp(&b.filter));
-    (needs, extensions)
+    let rest = reflow(&rest.join("\n")).trim().to_string();
+    (needs, extensions, rest)
 }
 
 /// Finds the need directives in `lines`, and those nested in their content.
 /// Returns the content of `lines` with each need block replaced by a pointer
-/// line, for the parent's description.
+/// line, for the parent's description. Outside any need (`parent` is `None`)
+/// need blocks are left out instead, so that moving a need is no change to the
+/// text around it.
 fn collect(
     lines: &[&str],
     parent: Option<&str>,
@@ -219,7 +229,9 @@ fn collect(
                 fields,
                 content: reflow(&own.join("\n")).trim_end().to_string(),
             });
-            rest.push(format!("{}↳ {}", " ".repeat(indent), id.as_deref().unwrap_or(&title)));
+            if parent.is_some() {
+                rest.push(format!("{}↳ {}", " ".repeat(indent), id.as_deref().unwrap_or(&title)));
+            }
         } else {
             // Not a need, but needs may be nested in it (a container, an admonition).
             rest.extend(lines[start..end].iter().take(1).map(|l| l.to_string()));
@@ -381,9 +393,12 @@ pub fn same_needs_json(left: &[u8], right: &[u8]) -> Option<bool> {
     Some(parse_json(left).ok()? == parse_json(right).ok()?)
 }
 
-/// Whether two reST texts have the same needs, though the text around them may differ.
+/// Whether two reST texts have the same needs and the same text around them.
+/// The needs may be in another order or wrapped differently, but a change
+/// outside them, such as in a note or info block, still counts: it changes
+/// the built document even when no need changes.
 pub fn same_rst_needs(left: &str, right: &str) -> bool {
-    let (l, r) = (parse_rst(left), parse_rst(right));
+    let (l, r) = (parse_rst_with_rest(left), parse_rst_with_rest(right));
     (!l.0.is_empty() || !l.1.is_empty()) && l == r
 }
 
@@ -501,6 +516,9 @@ Requirements
       At least 12
       characters.
 
+.. needtable::
+   :types: req
+
 .. needextend:: REQ_001
    :status: closed
 ";
@@ -508,5 +526,27 @@ Requirements
         let changed = moved.replace(":status: open", ":status: done");
         assert!(!same_rst_needs(RST, &changed));
         assert!(!rst_has_needs("Just text.\n\n.. note:: Hi\n"));
+    }
+
+    /// Text outside the needs is part of the document: changing it is a
+    /// difference, even though every need stays the same.
+    #[test]
+    fn text_around_needs_counts() {
+        let doc = |info: &str, table: &str| {
+            format!(
+                "Requirements\n============\n\nWhat the login must do.\n\n.. info:: {info}\n\n.. req:: R\n   :id: R_1\n\n   Text.\n\n\
+                 .. needtable::\n   :types: {table}\n\n.. note::\n\n   .. req:: Nested\n      :id: R_2\n"
+            )
+        };
+        let base = doc("Read this first.", "req");
+        assert!(same_rst_needs(&base, &base.replace("login must do.", "login\nmust do.")));
+        assert!(!same_rst_needs(&base, &doc("Read this later.", "req")), "info block changed");
+        assert!(!same_rst_needs(&base, &doc("Read this first.", "spec")), "needtable option changed");
+        assert!(!same_rst_needs(&base, &base.replace("Requirements\n============", "Reqs\n====")), "heading changed");
+        assert!(!same_rst_needs(&base, &base.replace(".. note::", ".. warning::")), "container changed");
+        // Moving the need out of the info block's way is still no change.
+        let moved = "Requirements\n============\n\nWhat the login must do.\n\n.. req:: R\n   :id: R_1\n\n   Text.\n\n\
+                     .. info:: Read this first.\n\n.. needtable::\n   :types: req\n\n.. note::\n\n   .. req:: Nested\n      :id: R_2\n";
+        assert!(same_rst_needs(&base, moved));
     }
 }

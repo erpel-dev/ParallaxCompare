@@ -1072,7 +1072,7 @@ fn content_equal_with(name: &str, left: &[u8], right: &[u8], renders: &mut Rende
                 return Some("same text, only line wrapping or heading underlines differ");
             }
             return needs::same_rst_needs(&l, &r)
-                .then_some("same needs, only their order or the text around them differ");
+                .then_some("same needs and text, only the order of the needs or line wrapping differ");
         }
         Kind::Python => {
             let (l, r) = (text::decode(left).text, text::decode(right).text);
