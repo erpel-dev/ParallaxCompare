@@ -310,10 +310,33 @@ fn special_kind(kind: fs::FileType) -> &'static str {
     "special file"
 }
 
-/// A symlink's target as Git stores it: the raw path text, with `/` separators.
+/// A symlink's target as Git stores it: the raw path bytes on Unix, every one
+/// of them (two targets that differ only in bytes that are not UTF-8 differ);
+/// the path text with `/` separators on Windows.
 fn link_target(path: &Path) -> std::io::Result<Vec<u8>> {
-    let target = fs::read_link(path)?.to_string_lossy().into_owned();
-    Ok(if cfg!(windows) { target.replace('\\', "/") } else { target }.into_bytes())
+    let target = fs::read_link(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(target.into_os_string().into_vec())
+    }
+    #[cfg(not(unix))]
+    Ok(target.to_string_lossy().replace('\\', "/").into_bytes())
+}
+
+/// The target path a symlink gets for `data`, its target as [`link_target`] reads
+/// it: the bytes as they are on Unix. Elsewhere a target that is not UTF-8 is an
+/// error rather than a changed target.
+pub(crate) fn link_path(data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::ffi::OsStr::from_bytes(data).into())
+    }
+    #[cfg(not(unix))]
+    std::str::from_utf8(data)
+        .map(Into::into)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "the symlink target is not valid UTF-8"))
 }
 
 impl Vfs for LocalFs {
@@ -451,7 +474,7 @@ impl LocalFs {
                     if fs::symlink_metadata(&abs).is_ok() {
                         fs::remove_file(&abs).map_err(io_err)?;
                     }
-                    make_symlink(&String::from_utf8_lossy(&data), &abs).map_err(io_err)
+                    link_path(&data).and_then(|target| make_symlink(&target, &abs)).map_err(io_err)
                 }
                 Change::Put { data, mtime, .. } => replace_file(&abs, &data, mtime, None).map_err(io_err),
                 Change::Remove { .. } => match fs::symlink_metadata(&abs) {
@@ -629,14 +652,14 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn make_symlink(link_to: &str, at: &Path) -> std::io::Result<()> {
+pub(crate) fn make_symlink(link_to: &Path, at: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(link_to, at)
 }
 
 /// Windows needs developer mode or admin rights for symlinks; the error is reported as is.
 #[cfg(windows)]
-pub(crate) fn make_symlink(link_to: &str, at: &Path) -> std::io::Result<()> {
-    let target = link_to.replace('/', "\\");
+pub(crate) fn make_symlink(link_to: &Path, at: &Path) -> std::io::Result<()> {
+    let target = link_to.to_string_lossy().replace('/', "\\");
     let resolved = at.parent().map(|p| p.join(&target));
     if resolved.is_some_and(|p| p.is_dir()) {
         std::os::windows::fs::symlink_dir(target, at)

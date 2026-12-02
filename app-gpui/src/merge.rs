@@ -59,11 +59,10 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// Binary data, or bytes the merge would change, are refused: see
+/// [`merge_session::decode_input`](parallax_core::merge_session::decode_input).
 fn text_or_error(name: &str, data: &[u8]) -> Result<TextDoc, String> {
-    if text::is_binary(data) {
-        return Err(format!("The {name} version is binary; binary files are resolved by choosing a whole version."));
-    }
-    Ok(text::decode(data))
+    parallax_core::merge_session::decode_input(name, data)
 }
 
 #[derive(Debug)]
@@ -409,6 +408,27 @@ pub(crate) mod tests {
         let a = Resolution::WorkTree(None);
         conflicts::stage(repo.path(), &[("a.txt".into(), a), ("b.txt".into(), b)]).unwrap();
         assert!(repo_state(repo.path()).unwrap().files.is_empty());
+    }
+
+    /// A version with bytes its encoding cannot read is not opened, since saving
+    /// would change them; a UTF-16 file with a BOM and CRLF saves back unchanged.
+    #[test]
+    fn merge_keeps_the_bytes_of_its_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n).to_string_lossy().into_owned();
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        std::fs::write(p("base"), utf16("\u{feff}a\r\nb\r\nc\r\n")).unwrap();
+        std::fs::write(p("local"), utf16("\u{feff}A\r\nb\r\nc\r\n")).unwrap();
+        std::fs::write(p("remote"), b"\xff\xfea\x00\r\x00\n\x00X").unwrap();
+        let source =
+            MergeSource::Files { base: p("base"), local: p("local"), remote: p("remote"), output: p("out.txt") };
+        let err = MergeDoc::open(&source).err().expect("refused");
+        assert!(err.contains("The remote version has bytes its encoding cannot read"), "{err}");
+
+        std::fs::write(p("remote"), utf16("\u{feff}a\r\nb\r\nC\r\n")).unwrap();
+        let mut doc = MergeDoc::open(&source).unwrap();
+        assert!(doc.save(false, true).unwrap(), "merged clean");
+        assert_eq!(std::fs::read(p("out.txt")).unwrap(), utf16("\u{feff}A\r\nb\r\nC\r\n"));
     }
 
     #[test]

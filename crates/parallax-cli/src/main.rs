@@ -338,18 +338,51 @@ fn print_tree(out: &mut impl Write, node: &Node, prefix: &str, all: bool, paint:
     Ok(())
 }
 
+/// The line terminators of `text` in order (`\n`, `\r\n` or `\r`; none for a last
+/// line without one).
+fn terminators(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                out.push("\r\n");
+                i += 1;
+            }
+            b'\r' => out.push("\r"),
+            b'\n' => out.push("\n"),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
 fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Result<bool> {
     let left_data = left.vfs.read(&left.root).with_context(|| format!("reading {}", left.root))?;
     let right_data = right.vfs.read(&right.root).with_context(|| format!("reading {}", right.root))?;
     let mut out = std::io::stdout().lock();
-    // As in a folder comparison: equal content with other permissions or times.
-    if cli.metadata && *left_data == *right_data {
-        let (l, r) = (left.vfs.stat(&left.root)?, right.vfs.stat(&right.root)?);
-        if let Some(change) = compare::metadata_change(&l, &r) {
-            writeln!(out, "Files differ: {change}")?;
-            return Ok(false);
+    // Every result, identical ones included, is one JSON document with `--json`.
+    let json = |out: &mut std::io::StdoutLock, value: serde_json::Value| writeln!(out, "{value}");
+    // As in a folder comparison: content that is the same or only similar, but other
+    // permissions or times. Checked wherever the content is found equal.
+    let metadata_change = || -> Result<Option<&'static str>> {
+        if !cli.metadata {
+            return Ok(None);
         }
-    }
+        let (l, r) = (left.vfs.stat(&left.root)?, right.vfs.stat(&right.root)?);
+        Ok(compare::metadata_change(&l, &r))
+    };
+    let metadata_differs = |out: &mut std::io::StdoutLock| -> Result<bool> {
+        let Some(change) = metadata_change()? else { return Ok(false) };
+        if cli.json {
+            json(out, serde_json::json!({ "identical": false, "kind": "metadata", "reason": change }))?;
+        } else {
+            writeln!(out, "Files differ: {change}")?;
+        }
+        Ok(true)
+    };
     let schemas =
         [cli.left_schema.as_deref().or(cli.schema.as_deref()), cli.right_schema.as_deref().or(cli.schema.as_deref())];
     if *left_data == *right_data
@@ -357,6 +390,12 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
         && !convert::flatbuffers::has_schema(left, "")
         && !convert::flatbuffers::has_schema(right, "")
     {
+        if metadata_differs(&mut out)? {
+            return Ok(false);
+        }
+        if cli.json {
+            json(&mut out, serde_json::json!({ "identical": true, "kind": "bytes" }))?;
+        }
         return Ok(true);
     }
     // Documents, executables, firmware and images are compared through their content view.
@@ -370,15 +409,36 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
     };
     if view == View::Image {
         let d = convert::image_diff(name, Some(&left_data), Some(&right_data))?;
+        let same = d.note.is_none() && d.different_pixels == 0;
+        if same && metadata_differs(&mut out)? {
+            return Ok(false);
+        }
+        if cli.json {
+            let mut value = serde_json::to_value(&d)?;
+            value["identical"] = same.into();
+            value["kind"] = "image".into();
+            json(&mut out, value)?;
+            return Ok(same);
+        }
         match (&d.note, d.different_pixels) {
             (Some(note), _) => writeln!(out, "Images differ: {note}")?,
             (None, 0) => writeln!(out, "Images have identical pixels; the files differ in encoding")?,
             (None, n) => writeln!(out, "Images differ in {n} of {} pixels, area {:?}", d.total_pixels, d.bounds)?,
         }
-        return Ok(d.note.is_none() && d.different_pixels == 0);
+        return Ok(same);
     }
     if view == View::Hex || (view == View::Text && (text::is_binary(&left_data) || text::is_binary(&right_data))) {
-        writeln!(out, "Binary files differ ({} vs {} bytes)", left_data.len(), right_data.len())?;
+        if cli.json {
+            let value = serde_json::json!({
+                "identical": false,
+                "kind": "binary",
+                "leftSize": left_data.len(),
+                "rightSize": right_data.len(),
+            });
+            json(&mut out, value)?;
+        } else {
+            writeln!(out, "Binary files differ ({} vs {} bytes)", left_data.len(), right_data.len())?;
+        }
         return Ok(false);
     }
     let (a, b) = if view == View::Text {
@@ -407,22 +467,32 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
         keyed: convert::keyed_view(view),
     };
     let diff = textdiff::diff_docs(&a, &b, &opts);
+    // With --strict-eol, as in a folder comparison, other line endings in the file's
+    // own text are a difference; a content view has no line endings of its own.
+    let eol_differs = view == View::Text && terminators(&a.text) != terminators(&b.text);
+    let same = diff.sections.is_empty() && !(cli.strict_eol && eol_differs);
+    if same && metadata_differs(&mut out)? {
+        return Ok(false);
+    }
     if cli.json {
         let value = serde_json::json!({
+            "identical": same,
+            "kind": "text",
+            "view": view.label(),
             "stats": diff.stats,
             "sections": diff.sections,
             "rows": diff.rows,
             "left": { "encoding": a.encoding, "lineEnding": a.line_ending },
             "right": { "encoding": b.encoding, "lineEnding": b.line_ending },
         });
-        writeln!(out, "{value}")?;
-        return Ok(diff.sections.is_empty());
+        json(&mut out, value)?;
+        return Ok(same);
     }
     if diff.sections.is_empty() {
-        if a.line_ending != b.line_ending {
+        if eol_differs {
             writeln!(out, "Files differ only in line endings ({:?} vs {:?})", a.line_ending, b.line_ending)?;
         }
-        return Ok(true);
+        return Ok(same);
     }
     // A Git revision is named with the file, so two revisions of one repository differ.
     let label = |info: &parallax_core::source::SourceInfo| match &info.rev {

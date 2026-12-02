@@ -253,9 +253,12 @@
   <div class="list">
     {#if target && writable}
       <div class="thread new">
+        <!-- One composer per pull request and lines: moving to other lines starts that draft, not this one. -->
+        {#key `${data.url}\n${target.path}:${target.side}:${target.start}-${target.end}`}
         <Composer heading="New comment on {path === null ? `${target.path} · ` : ""}{target.end ? `${target.side} ` : ""}{lines(target.start, target.end)}" url={data.url}
           target="new:{target.path}:{target.side}:{target.start}-{target.end}" suggestion={target.side === "right" && target.end ? (target.suggestion ?? null) : null}
           {busy} actions={commentActions()} onCancel={() => (prConversations.composer = null)} />
+        {/key}
       </div>
     {/if}
     {#if tab === "conversation"}
