@@ -130,6 +130,59 @@ impl IndexStat {
     }
 }
 
+/// Whether Git may store a working-tree file differently from its bytes on disk:
+/// `core.autocrlf`, or a `text`, `eol`, `crlf`, `filter`, `working-tree-encoding` or
+/// `ident` attribute in any attributes file that applies (the tracked
+/// `.gitattributes` files, `info/attributes`, `core.attributesFile` or the user's
+/// and the system's). Unset attributes (`-text`, `binary`) convert nothing.
+fn may_convert<'a>(repo: &gix::Repository, tracked: impl Iterator<Item = &'a gix::bstr::BStr>) -> bool {
+    let config = repo.config_snapshot();
+    let autocrlf = config.string("core.autocrlf").map(|v| v.to_string().to_ascii_lowercase());
+    if autocrlf.is_some_and(|v| !matches!(v.as_str(), "false" | "no" | "off" | "0" | "")) {
+        return true;
+    }
+    let mut files: Vec<PathBuf> = vec![repo.common_dir().join("info").join("attributes")];
+    match config.trusted_path("core.attributesFile") {
+        Ok(Some(path)) => files.push(path),
+        // Configured but not usable: it may convert.
+        Err(_) => return true,
+        Ok(None) => files.extend(gix::path::env::xdg_config("attributes", &mut gix::path::env::var)),
+    }
+    if let Some(prefix) = gix::path::env::installation_config_prefix() {
+        files.push(prefix.join("gitattributes"));
+    }
+    if let Some(workdir) = repo.workdir() {
+        files.push(workdir.join(".gitattributes"));
+        for path in tracked {
+            if path == ".gitattributes" || path.ends_with(b"/.gitattributes") {
+                match gix::path::from_bstr(path) {
+                    Ok(path) => files.push(workdir.join(path)),
+                    Err(_) => return true,
+                }
+            }
+        }
+    }
+    files.iter().any(|path| match std::fs::read(path) {
+        Ok(data) => attributes_convert(&String::from_utf8_lossy(&data)),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    })
+}
+
+/// Whether a `.gitattributes` text sets or defines any attribute that converts
+/// file contents between the working tree and the repository.
+fn attributes_convert(text: &str) -> bool {
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).any(|line| {
+        // The first word is the pattern, or the name of an `[attr]` macro.
+        line.split_whitespace().skip(1).any(|attr| {
+            if attr.starts_with(['-', '!']) {
+                return false;
+            }
+            let name = attr.split_once('=').map_or(attr, |(name, _)| name);
+            matches!(name, "text" | "eol" | "crlf" | "filter" | "working-tree-encoding" | "ident")
+        })
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedRev {
     pub commit: Option<CommitInfo>,
@@ -169,7 +222,8 @@ impl GitRepo {
                 Err(_) if !repo.git_dir().join("index").exists() => return Ok(Vec::new()),
                 Err(e) => return Err(Error::git(e)),
             };
-            Ok(index.entries().iter().map(|e| e.path(&index).to_str_lossy().into_owned()).collect())
+            // A path that is not valid UTF-8 has no file in the walk to match.
+            Ok(index.entries().iter().filter_map(|e| e.path(&index).to_str().ok().map(str::to_owned)).collect())
         })
     }
 
@@ -185,12 +239,19 @@ impl GitRepo {
                 Err(e) => return Err(Error::git(e)),
             };
             let mut info = IndexInfo { paths: Vec::with_capacity(index.entries().len()), ..Default::default() };
+            // A blob id names the bytes after Git's clean conversion (line endings,
+            // `working-tree-encoding`, filters, `ident`), not the bytes on disk. Where
+            // any such conversion may apply, the id says nothing about the file.
+            let converts = may_convert(repo, index.entries().iter().map(|e| e.path(&index)));
             let skip = gix::index::entry::Flags::ASSUME_VALID
                 | gix::index::entry::Flags::SKIP_WORKTREE
                 | gix::index::entry::Flags::INTENT_TO_ADD;
             for entry in index.entries() {
-                let path = entry.path(&index).to_str_lossy().into_owned();
-                let usable = entry.stage() == gix::index::entry::Stage::Unconflicted
+                let Ok(path) = entry.path(&index).to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let usable = !converts
+                    && entry.stage() == gix::index::entry::Stage::Unconflicted
                     && !entry.flags.intersects(skip)
                     && matches!(entry.mode, gix::index::entry::Mode::FILE | gix::index::entry::Mode::FILE_EXECUTABLE)
                     // Racily clean: written in the same moment as the index, it may have
@@ -400,7 +461,9 @@ impl Vfs for GitTreeFs {
             let mut out = Vec::new();
             for entry in tree.iter() {
                 let entry = entry.map_err(Error::git)?;
-                let name = entry.filename().to_str_lossy().into_owned();
+                let Ok(name) = entry.filename().to_str().map(str::to_owned) else {
+                    return Err(unusable_name(&entry.filename().to_str_lossy()));
+                };
                 // A hand-crafted tree can name an entry `..` or `a/b`; Git itself
                 // refuses to check those out, and they must not become path parts here.
                 if crate::vfs::check_rel(&name).is_err() || name.contains(['/', '\\']) {
@@ -453,12 +516,14 @@ pub struct GitIndexFs {
     repo: GitRepo,
     /// Per folder: name, kind and object id of each entry.
     dirs: HashMap<String, Vec<(String, GitEntryKind, ObjectId)>>,
+    /// Folders holding a name that is not valid UTF-8, with that name (lossy).
+    unusable: HashMap<String, String>,
     label: String,
 }
 
 impl GitIndexFs {
     pub fn new(repo: GitRepo, label: impl Into<String>) -> Result<Self> {
-        let entries: Vec<(String, GitEntryKind, ObjectId)> = repo.with(|r| {
+        let entries: Vec<(gix::bstr::BString, GitEntryKind, ObjectId)> = repo.with(|r| {
             let index = match r.open_index() {
                 Ok(index) => index,
                 Err(_) if !r.git_dir().join("index").exists() => return Ok(Vec::new()),
@@ -477,19 +542,39 @@ impl GitIndexFs {
                         Mode::COMMIT => GitEntryKind::Commit,
                         _ => return None,
                     };
-                    Some((e.path(&index).to_str_lossy().into_owned(), kind, e.id))
+                    Some((e.path(&index).to_owned(), kind, e.id))
                 })
                 .collect())
         })?;
         let mut dirs: HashMap<String, Vec<(String, GitEntryKind, ObjectId)>> = HashMap::new();
+        let mut unusable = HashMap::new();
         dirs.insert(String::new(), Vec::new());
         for (path, kind, id) in entries {
-            if crate::vfs::check_rel(&path).is_err() {
+            // Up to the first part that is not valid UTF-8: its folder is not compared.
+            let mut parts = Vec::new();
+            let mut bad = None;
+            for part in path.split(|&b| b == b'/') {
+                match std::str::from_utf8(part) {
+                    Ok(part) => parts.push(part),
+                    Err(_) => {
+                        bad = Some(String::from_utf8_lossy(part).into_owned());
+                        break;
+                    }
+                }
+            }
+            let valid = parts.join("/");
+            if crate::vfs::check_rel(&valid).is_err() {
                 continue;
             }
+            let name = match bad {
+                Some(name) => {
+                    parts.push("");
+                    Some(name)
+                }
+                None => None,
+            };
             // Folders on the way, each listed once in its parent.
             let mut parent = String::new();
-            let parts: Vec<&str> = path.split('/').collect();
             for part in &parts[..parts.len() - 1] {
                 let dir = crate::vfs::join(&parent, part);
                 if !dirs.contains_key(&dir) {
@@ -502,10 +587,14 @@ impl GitIndexFs {
                 }
                 parent = dir;
             }
-            let name = parts[parts.len() - 1].to_string();
-            dirs.entry(parent).or_default().push((name, kind, id));
+            match name {
+                Some(name) => {
+                    unusable.entry(parent).or_insert(name);
+                }
+                None => dirs.entry(parent).or_default().push((parts[parts.len() - 1].to_string(), kind, id)),
+            }
         }
-        Ok(GitIndexFs { repo, dirs, label: label.into() })
+        Ok(GitIndexFs { repo, dirs, unusable, label: label.into() })
     }
 
     fn find(&self, path: &str) -> Result<(GitEntryKind, ObjectId)> {
@@ -542,6 +631,9 @@ impl Vfs for GitIndexFs {
     fn list(&self, dir: &str) -> Result<Vec<Entry>> {
         crate::vfs::check_rel(dir)?;
         let list = self.dirs.get(dir).ok_or_else(|| Error::NotFound(dir.to_string()))?;
+        if let Some(name) = self.unusable.get(dir) {
+            return Err(unusable_name(name));
+        }
         self.repo.with(|repo| list.iter().map(|(name, kind, id)| self.entry(repo, name, *kind, *id)).collect())
     }
 
@@ -565,6 +657,13 @@ impl Vfs for GitIndexFs {
     }
 }
 
+/// Why a folder holding a name that is not valid UTF-8 is not compared: shown
+/// with replacement characters, two such names could look like one, and a
+/// changed file would hide behind an unchanged one.
+fn unusable_name(name: &str) -> Error {
+    Error::Unsupported(format!("holds a name that is not valid UTF-8 ({name}), so this folder is not compared"))
+}
+
 /// The Git blob id a file with this content would get, for comparing local files
 /// against Git objects without reading the object.
 pub fn blob_id(data: &[u8]) -> Option<ObjectId> {
@@ -584,6 +683,26 @@ mod tests {
             .current_dir(dir)
             .output()
             .is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn conversion_attributes() {
+        for text in [
+            "* text=auto",
+            "*.txt eol=crlf",
+            "*.c filter=lfs",
+            "*.x working-tree-encoding=UTF-16",
+            "*.c ident",
+            "[attr]mine text",
+            "x crlf",
+        ] {
+            assert!(attributes_convert(text), "{text}");
+        }
+        for text in
+            ["", "# * text", "*.png binary", "*.png -text -diff", "*.txt !eol", "*.md diff=markdown linguist-vendored"]
+        {
+            assert!(!attributes_convert(text), "{text}");
+        }
     }
 
     /// A repository with two commits and an annotated tag on the first.

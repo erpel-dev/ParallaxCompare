@@ -266,21 +266,38 @@ fn copy_entry(
         if dir.symlink_metadata(name).is_ok() {
             dir.remove_file(name).map_err(io_err)?;
         }
-        let link_to = String::from_utf8_lossy(&data).into_owned();
+        let link_to = crate::vfs::local::link_path(&data).map_err(io_err)?;
         #[cfg(not(windows))]
         dir.symlink_contents(&link_to, name).map_err(io_err)?;
         #[cfg(windows)]
-        if source_path.as_deref().is_some_and(Path::is_dir) {
-            dir.symlink_dir(link_to.replace('/', "\\"), name).map_err(io_err)?;
-        } else {
-            dir.symlink_file(link_to.replace('/', "\\"), name).map_err(io_err)?;
+        {
+            let link_to = link_to.to_string_lossy().replace('/', "\\");
+            if source_path.as_deref().is_some_and(Path::is_dir) {
+                dir.symlink_dir(link_to, name).map_err(io_err)?;
+            } else {
+                dir.symlink_file(link_to, name).map_err(io_err)?;
+            }
         }
     } else {
         // Written next to the target and renamed over it: a symlink there is replaced, not
         // followed, and the target is only replaced once the copy is complete. The file
         // keeps the source's permissions (the executable bit), when the source is on disk.
-        let permissions = source_path.and_then(|p| fs::metadata(p).ok()).map(|m| m.permissions());
+        let permissions = source_path.as_deref().and_then(|p| fs::metadata(p).ok()).map(|m| m.permissions());
         replace_file_at(destination, at, &data, entry.mtime, permissions).map_err(io_err)?;
+        // From a Git revision or an archive, the entry's mode says whether it is
+        // executable: the copy is made so (or not) where it can read, whatever the
+        // file it replaced was.
+        #[cfg(unix)]
+        if source_path.is_none()
+            && let Some(mode) = entry.mode
+        {
+            use cap_std::fs::PermissionsExt;
+            let current = destination.metadata(at).map_err(io_err)?.permissions().mode() & 0o7777;
+            let wanted = if mode & 0o111 != 0 { current | ((current & 0o444) >> 2) } else { current & !0o111 };
+            if wanted != current {
+                destination.set_permissions(at, cap_std::fs::Permissions::from_mode(wanted)).map_err(io_err)?;
+            }
+        }
     }
     progress.advance(1)?;
     Ok(1)
