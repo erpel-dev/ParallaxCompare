@@ -168,11 +168,10 @@ fn read_file(path: &str) -> CmdResult<Vec<u8>> {
     std::fs::read(path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// Binary data, or bytes the merge would change, are refused: see
+/// [`merge_session::decode_input`](parallax_core::merge_session::decode_input).
 fn text_or_error(name: &str, data: &[u8]) -> CmdResult<TextDoc> {
-    if text::is_binary(data) {
-        return Err(format!("The {name} version is binary; binary files are resolved by choosing a whole version."));
-    }
-    Ok(text::decode(data))
+    parallax_core::merge_session::decode_input(name, data)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -723,4 +722,25 @@ pub async fn stage_conflicts(workdir: String, paths: Vec<(String, bool, Option<F
         conflicts::stage(Path::new(&workdir), &paths).map_err(err)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A version with bytes its encoding cannot read is not opened, since saving
+    /// would change them; one that reads back exactly is.
+    #[test]
+    fn merge_refuses_inputs_it_would_change() {
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let (base, local) = (utf16("\u{feff}a\r\nb\r\nc\r\n"), utf16("\u{feff}A\r\nb\r\nc\r\n"));
+        let labels = || ["local".to_string(), "base".to_string(), "remote".to_string()];
+        let out = PathBuf::from("out.txt");
+        let tab = |remote: &[u8]| new_tab(&base, &local, remote, out.clone(), labels(), None, false, None);
+        let err = tab(b"\xff\xfea\x00\r\x00\n\x00X").err().expect("refused");
+        assert!(err.contains("The remote version has bytes its encoding cannot read"), "{err}");
+        let tab = tab(&utf16("\u{feff}a\r\nb\r\nC\r\n")).unwrap();
+        assert!(tab.session.is_clean());
+        assert_eq!(tab.session.result().encode().unwrap(), utf16("\u{feff}A\r\nb\r\nC\r\n"));
+    }
 }

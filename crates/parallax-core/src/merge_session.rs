@@ -780,6 +780,21 @@ pub fn same_but_labels(a: &str, b: &str) -> bool {
         })
 }
 
+/// One input of a merge in the app, as text: an error for binary data, and for
+/// bytes its encoding cannot read, which would come back changed (as U+FFFD) in
+/// anything saved from the merge. Both are resolved by taking a whole version.
+pub fn decode_input(name: &str, data: &[u8]) -> Result<TextDoc, String> {
+    if text::is_binary(data) {
+        return Err(format!("The {name} version is binary; binary files are resolved by choosing a whole version."));
+    }
+    text::decode_exact(data).ok_or_else(|| {
+        format!(
+            "The {name} version has bytes its encoding cannot read, which merging it line by line would change; \
+             resolve the file by choosing a whole version."
+        )
+    })
+}
+
 /// Decodes the three inputs of a merge.
 pub fn decode3(base: &[u8], local: &[u8], remote: &[u8]) -> (TextDoc, TextDoc, TextDoc) {
     (text::decode(base), text::decode(local), text::decode(remote))
@@ -794,6 +809,18 @@ mod tests {
         let options =
             MergeOptions { labels: [Some("L".into()), Some("B".into()), Some("R".into())], ..Default::default() };
         MergeSession::new(b, l, r, options)
+    }
+
+    #[test]
+    fn inputs_that_would_change_are_refused() {
+        assert_eq!(decode_input("local", "a\nb\n".as_bytes()).unwrap().text, "a\nb\n");
+        assert_eq!(decode_input("base", b"").unwrap().text, "");
+        let utf16: Vec<u8> = "\u{feff}A\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_input("local", &utf16).unwrap().text, "A\r\n");
+        assert!(decode_input("local", b"\0\x01").err().unwrap().contains("binary"));
+        // UTF-16LE with half a code unit at the end: it would be saved as U+FFFD.
+        let err = decode_input("remote", b"\xff\xfeA\x00X").err().unwrap();
+        assert!(err.starts_with("The remote version has bytes its encoding cannot read"), "{err}");
     }
 
     const BASE: &str = "a\nb\nc\nd\ne\nf\ng\n";
