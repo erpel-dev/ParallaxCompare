@@ -11,7 +11,7 @@
 const ADORNMENT: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 
 /// Directives whose content is taken literally.
-const LITERAL_DIRECTIVES: &[&str] = &[
+pub(super) const LITERAL_DIRECTIVES: &[&str] = &[
     "code",
     "code-block",
     "sourcecode",
