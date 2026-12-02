@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::rst::reflow;
+use super::rst::{LITERAL_DIRECTIVES, reflow};
 use crate::{Error, Result};
 
 /// Directive names of the default need types.
@@ -116,30 +116,80 @@ pub fn rst_has_needs(text: &str) -> bool {
 
 /// The needs and `needextend`s of a reST text.
 pub fn parse_rst(text: &str) -> (Vec<Need>, Vec<Extension>) {
+    let found = parse_rst_with_rest(text);
+    (found.needs, found.extensions)
+}
+
+/// What [`collect`] finds in a reST text.
+#[derive(Debug, Default, PartialEq)]
+struct Found {
+    needs: Vec<Need>,
+    extensions: Vec<Extension>,
+    /// Outside any need, for each need: the non-need block it sits in (`0` for the
+    /// document itself, else the block's number in document order) and its id or
+    /// title. Sorted, so that reordering needs inside one block is no change, while
+    /// moving a need into another admonition or container is.
+    placement: Vec<(usize, String)>,
+    /// The text outside the needs: the document with every need and `needextend`
+    /// block left out, reflowed.
+    rest: String,
+}
+
+/// State of a [`collect`] walk.
+#[derive(Default)]
+struct Walk {
+    needs: Vec<Need>,
+    extensions: Vec<Extension>,
+    placement: Vec<(usize, String)>,
+    /// Non-need blocks met outside any need so far, to number them.
+    blocks: usize,
+    /// Leave a `↳ id` pointer where a need is taken out even outside any need, as
+    /// the descriptions of `needs.json` want.
+    pointers: bool,
+}
+
+/// The needs and `needextend`s of a reST text, where they sit, and the text outside them.
+fn parse_rst_with_rest(text: &str) -> Found {
     let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
-    let mut needs = Vec::new();
-    let mut extensions = Vec::new();
-    collect(&lines, None, &mut needs, &mut extensions);
+    let mut walk = Walk::default();
+    let rest = collect(&lines, None, 0, &mut walk);
+    let Walk { mut needs, mut extensions, mut placement, .. } = walk;
     needs.sort_by_key(Need::sort_key);
     extensions.sort_by(|a, b| a.filter.cmp(&b.filter));
-    (needs, extensions)
+    placement.sort();
+    // `reflow` drops leading blank lines and trailing spaces; leading indentation
+    // stays, since it makes a block quote.
+    let rest = reflow(&rest.join("\n")).trim_end().to_string();
+    Found { needs, extensions, placement, rest }
 }
 
 /// Finds the need directives in `lines`, and those nested in their content.
 /// Returns the content of `lines` with each need block replaced by a pointer
-/// line, for the parent's description.
-fn collect(
-    lines: &[&str],
-    parent: Option<&str>,
-    needs: &mut Vec<Need>,
-    extensions: &mut Vec<Extension>,
-) -> Vec<String> {
+/// line, for the parent's description. Outside any need (`parent` is `None`)
+/// need blocks are left out instead, unless `walk.pointers` asks for them, and
+/// where they were is kept in `walk.placement` under `block`, the non-need block
+/// they are in. Literal blocks (after `::`, and code and other literal
+/// directives) are kept as they are: needs shown there are examples, not needs.
+fn collect(lines: &[&str], parent: Option<&str>, block: usize, walk: &mut Walk) -> Vec<String> {
     let mut rest = Vec::new();
     let mut i = 0;
+    // Inside a literal block after `::`: lines indented deeper than this are text.
+    let mut literal: Option<usize> = None;
     while i < lines.len() {
         let line = lines[i];
         let indent = indent_of(line);
+        if let Some(base) = literal {
+            if line.is_empty() || indent > base {
+                rest.push(line.to_string());
+                i += 1;
+                continue;
+            }
+            literal = None;
+        }
         let Some((name, argument)) = directive(line.trim_start()) else {
+            if line.ends_with("::") {
+                literal = Some(indent);
+            }
             rest.push(line.to_string());
             i += 1;
             continue;
@@ -155,21 +205,29 @@ fn collect(
         while end > i && lines[end - 1].is_empty() {
             end -= 1;
         }
-        let block = &lines[i..end];
+        if LITERAL_DIRECTIVES.contains(&name) {
+            rest.extend(lines[start..end].iter().map(|l| l.to_string()));
+            i = end;
+            continue;
+        }
+        let lines_of_block = &lines[i..end];
 
         // The argument may go on over the next lines, up to the options.
         let mut title = argument.to_string();
         let mut j = 0;
-        while j < block.len() && !block[j].is_empty() && !block[j].trim_start().starts_with(':') {
+        while j < lines_of_block.len()
+            && !lines_of_block[j].is_empty()
+            && !lines_of_block[j].trim_start().starts_with(':')
+        {
             title.push(' ');
-            title.push_str(block[j].trim());
+            title.push_str(lines_of_block[j].trim());
             j += 1;
         }
         // Options: `:key: value`, continued on deeper-indented lines.
         let mut fields = BTreeMap::new();
         let mut current: Option<(String, String)> = None;
-        while j < block.len() && !block[j].is_empty() {
-            let text = block[j].trim();
+        while j < lines_of_block.len() && !lines_of_block[j].is_empty() {
+            let text = lines_of_block[j].trim();
             let option = text.strip_prefix(':').and_then(|t| t.split_once(':'));
             match option {
                 Some((key, value)) if !key.contains(' ') || current.is_none() => {
@@ -199,31 +257,44 @@ fn collect(
             .collect();
 
         // The content, dedented.
-        let body: Vec<&str> = block[j..].iter().copied().skip_while(|l| l.is_empty()).collect();
+        let body: Vec<&str> = lines_of_block[j..].iter().copied().skip_while(|l| l.is_empty()).collect();
         let cut = body.iter().filter(|l| !l.is_empty()).map(|l| indent_of(l)).min().unwrap_or(0);
         let body: Vec<&str> = body.iter().map(|l| l.get(cut..).unwrap_or_else(|| l.trim_start())).collect();
 
         if name == "needextend" {
-            extensions.push(Extension { filter: argument.to_string(), fields });
+            walk.extensions.push(Extension { filter: argument.to_string(), fields });
         } else if is_need(name, &fields) {
             let mut fields = fields;
             let id = fields.remove("id");
             if let Some(parent) = parent {
                 fields.insert("parent".into(), parent.into());
             }
-            let own = collect(&body, id.as_deref().or(Some(&title)), needs, extensions);
-            needs.push(Need {
-                id: id.clone(),
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let name_of = id.clone().unwrap_or_else(|| title.clone());
+            let own = collect(&body, Some(&name_of), block, walk);
+            walk.needs.push(Need {
+                id,
                 kind: name.to_string(),
-                title: title.split_whitespace().collect::<Vec<_>>().join(" "),
+                title,
                 fields,
                 content: reflow(&own.join("\n")).trim_end().to_string(),
             });
-            rest.push(format!("{}↳ {}", " ".repeat(indent), id.as_deref().unwrap_or(&title)));
+            if parent.is_none() {
+                walk.placement.push((block, name_of.clone()));
+            }
+            if parent.is_some() || walk.pointers {
+                rest.push(format!("{}↳ {name_of}", " ".repeat(indent)));
+            }
         } else {
             // Not a need, but needs may be nested in it (a container, an admonition).
-            rest.extend(lines[start..end].iter().take(1).map(|l| l.to_string()));
-            rest.extend(collect(block, parent, needs, extensions));
+            let inner = if parent.is_none() {
+                walk.blocks += 1;
+                walk.blocks
+            } else {
+                block
+            };
+            rest.push(line.to_string());
+            rest.extend(collect(lines_of_block, parent, inner, walk));
         }
         i = end;
     }
@@ -281,7 +352,7 @@ pub fn parse_json(data: &[u8]) -> Result<(String, BTreeMap<String, Vec<Need>>)> 
 /// are listed on their own.
 fn without_needs(content: &str) -> String {
     let lines: Vec<&str> = content.lines().map(str::trim_end).collect();
-    collect(&lines, None, &mut Vec::new(), &mut Vec::new()).join("\n")
+    collect(&lines, None, 0, &mut Walk { pointers: true, ..Walk::default() }).join("\n")
 }
 
 /// Defaults that say nothing: null, "", [], {}, false and 0.
@@ -381,10 +452,14 @@ pub fn same_needs_json(left: &[u8], right: &[u8]) -> Option<bool> {
     Some(parse_json(left).ok()? == parse_json(right).ok()?)
 }
 
-/// Whether two reST texts have the same needs, though the text around them may differ.
+/// Whether two reST texts have the same needs and the same text around them.
+/// The needs may be in another order or wrapped differently, but a change
+/// outside them, such as in a note or info block, still counts: it changes
+/// the built document even when no need changes. So does moving a need into
+/// another admonition or container.
 pub fn same_rst_needs(left: &str, right: &str) -> bool {
-    let (l, r) = (parse_rst(left), parse_rst(right));
-    (!l.0.is_empty() || !l.1.is_empty()) && l == r
+    let (l, r) = (parse_rst_with_rest(left), parse_rst_with_rest(right));
+    (!l.needs.is_empty() || !l.extensions.is_empty()) && l == r
 }
 
 #[cfg(test)]
@@ -501,6 +576,9 @@ Requirements
       At least 12
       characters.
 
+.. needtable::
+   :types: req
+
 .. needextend:: REQ_001
    :status: closed
 ";
@@ -508,5 +586,77 @@ Requirements
         let changed = moved.replace(":status: open", ":status: done");
         assert!(!same_rst_needs(RST, &changed));
         assert!(!rst_has_needs("Just text.\n\n.. note:: Hi\n"));
+    }
+
+    /// Text outside the needs is part of the document: changing it is a
+    /// difference, even though every need stays the same.
+    #[test]
+    fn text_around_needs_counts() {
+        let doc = |info: &str, table: &str| {
+            format!(
+                "Requirements\n============\n\nWhat the login must do.\n\n.. info:: {info}\n\n.. req:: R\n   :id: R_1\n\n   Text.\n\n\
+                 .. needtable::\n   :types: {table}\n\n.. note::\n\n   .. req:: Nested\n      :id: R_2\n"
+            )
+        };
+        let base = doc("Read this first.", "req");
+        assert!(same_rst_needs(&base, &base.replace("login must do.", "login\nmust do.")));
+        assert!(!same_rst_needs(&base, &doc("Read this later.", "req")), "info block changed");
+        assert!(!same_rst_needs(&base, &doc("Read this first.", "spec")), "needtable option changed");
+        assert!(!same_rst_needs(&base, &base.replace("Requirements\n============", "Reqs\n====")), "heading changed");
+        assert!(!same_rst_needs(&base, &base.replace(".. note::", ".. warning::")), "container changed");
+        // Moving the need out of the info block's way is still no change.
+        let moved = "Requirements\n============\n\nWhat the login must do.\n\n.. req:: R\n   :id: R_1\n\n   Text.\n\n\
+                     .. info:: Read this first.\n\n.. needtable::\n   :types: req\n\n.. note::\n\n   .. req:: Nested\n      :id: R_2\n";
+        assert!(same_rst_needs(&base, moved));
+    }
+
+    /// Leading indentation makes a block quote; it is not layout to strip.
+    #[test]
+    fn leading_indentation_counts() {
+        let need = "\n\n.. req:: R\n   :id: R_1\n";
+        assert!(!same_rst_needs(&format!("   Read this first.{need}"), &format!("Read this first.{need}")));
+        assert!(same_rst_needs(&format!("\n\n   Read this first.{need}"), &format!("   Read this first.{need}")));
+    }
+
+    /// Need directives in literal blocks are examples: kept as text, in order.
+    #[test]
+    fn needs_in_literal_blocks_are_text() {
+        let doc = |a: &str, b: &str| {
+            format!(
+                ".. req:: R\n   :id: R_1\n\nExample:\n\n.. code-block:: rst\n\n   .. req:: {a}\n      :id: {a}\n\n   \
+                 .. req:: {b}\n      :id: {b}\n\nAlso::\n\n   .. spec:: {a}\n      :id: X_{a}\n"
+            )
+        };
+        let (needs, _) = parse_rst(&doc("EX_1", "EX_2"));
+        assert_eq!(needs.iter().map(|n| n.id.as_deref().unwrap()).collect::<Vec<_>>(), ["R_1"]);
+        assert!(!same_rst_needs(&doc("EX_1", "EX_2"), &doc("EX_2", "EX_1")), "examples swapped");
+    }
+
+    /// A need belongs to the admonition or container it is in.
+    #[test]
+    fn needs_keep_their_container() {
+        let doc = |a: &str, b: &str, c: &str| {
+            format!(
+                ".. note::\n\n   Prose.\n\n   .. req:: {a}\n      :id: {a}\n\n   .. req:: {b}\n      :id: {b}\n\n\
+                 .. warning::\n\n   More prose.\n\n   .. req:: {c}\n      :id: {c}\n"
+            )
+        };
+        let base = doc("R_1", "R_2", "R_3");
+        assert!(same_rst_needs(&base, &doc("R_2", "R_1", "R_3")), "reordered within the note");
+        assert!(!same_rst_needs(&base, &doc("R_3", "R_2", "R_1")), "swapped between note and warning");
+    }
+
+    /// `needs.json` descriptions keep a pointer where a nested need was.
+    #[test]
+    fn json_descriptions_keep_nested_pointers() {
+        let json = |content: &str| {
+            format!(
+                r#"{{"versions": {{"1": {{"needs": {{"P_1": {{"id": "P_1", "type": "req", "content": "{content}"}}}}}}}}}}"#
+            )
+        };
+        let before = json(r"Intro.\n\n.. spec:: Child\n   :id: C_1\n\nOutro.");
+        let after = json(r"Intro.\n\nOutro.\n\n.. spec:: Child\n   :id: C_1");
+        assert!(render_json(before.as_bytes()).unwrap().contains("Intro.\n\n    ↳ C_1\n\n    Outro."));
+        assert!(!same_needs_json(before.as_bytes(), after.as_bytes()).unwrap());
     }
 }
