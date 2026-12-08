@@ -48,6 +48,22 @@ fn is_adornment(line: &str) -> bool {
     }
 }
 
+/// A section title starting here, with its adornment and whether it has an overline.
+pub(super) fn section_title<'a>(lines: &[&'a str]) -> Option<(&'a str, char, bool)> {
+    let first = *lines.first()?;
+    let over = is_adornment(first) && lines.get(2).is_some_and(|l| is_adornment(l));
+    let title_at = usize::from(over);
+    let title = lines.get(title_at)?.trim();
+    let under = *lines.get(title_at + 1)?;
+    // Docutils allows short adornments from three characters on.
+    let width = under.trim_end().len();
+    if title.is_empty() || is_adornment(title) || !is_adornment(under) || (width < 3 && width < title.chars().count()) {
+        return None;
+    }
+    let mark = under.chars().next()?;
+    (!over || first.starts_with(mark)).then_some((title, mark, over))
+}
+
 /// The width of a list marker at the start of `text`, so continuation lines
 /// indented to the item's text join it.
 fn list_marker(text: &str) -> Option<usize> {
@@ -155,27 +171,14 @@ pub fn reflow(text: &str) -> String {
 
         // Section titles, at the top level: "Title" + "=====", or with an overline too.
         if indent == 0 && para.is_none() {
-            let over = is_adornment(line) && lines.get(i + 2).is_some_and(|l| is_adornment(l));
-            let (title_at, under_at) = if over { (i + 1, i + 2) } else { (i, i + 1) };
-            let title = lines.get(title_at).map(|l| l.trim()).unwrap_or("");
-            let under = lines.get(under_at).copied().unwrap_or("");
-            // docutils wants the underline as long as the title; short ones only
-            // pass from three characters on, so `--` under a word is no heading.
-            let long_enough = under.trim_end().len() >= 3 || under.trim_end().len() >= title.chars().count();
-            if !title.is_empty()
-                && !is_adornment(title)
-                && is_adornment(under)
-                && long_enough
-                && (!over || lines[i].trim_end().chars().next() == under.chars().next())
-            {
-                let mark = under.chars().next().expect("adornment is not empty");
+            if let Some((title, mark, over)) = section_title(&lines[i..]) {
                 let rule: String = std::iter::repeat_n(mark, title.chars().count()).collect();
                 if over {
                     out.push(rule.clone());
                 }
                 out.push(title.to_string());
                 out.push(rule);
-                i = under_at + 1;
+                i += 2 + usize::from(over);
                 continue;
             }
             // A transition: a lone adornment line.

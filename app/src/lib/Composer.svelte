@@ -10,7 +10,7 @@
 </script>
 
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { commentHtml } from "./markdown";
   import { unsent } from "./prConversation.svelte";
 
@@ -45,7 +45,7 @@
   // never written over the draft of the lines it was not written for.
   // svelte-ignore state_referenced_locally
   const draft = { url, target };
-  let text = $state(unsent.get(draft.url, draft.target) || initial);
+  let text = $state(untrack(() => unsent.get(draft.url, draft.target) || initial));
   let preview = $state(false);
   let area = $state<HTMLTextAreaElement>();
   const empty = $derived(!text.trim());
@@ -57,7 +57,8 @@
 
   async function run(action: ComposerAction) {
     if (empty || busy) return;
-    if (await action.run(text)) {
+    const submitted = text;
+    if (await action.run(submitted) && text === submitted && unsent.get(draft.url, draft.target) === submitted) {
       unsent.set(draft.url, draft.target, "");
       text = "";
     }

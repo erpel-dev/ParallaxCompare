@@ -387,18 +387,23 @@ fn worktree_blob_ids_do_not_hide_converted_bytes() {
         let repo = dir.path().join(name);
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
-        fs::write(repo.join(".gitattributes"), format!("*.txt working-tree-encoding={encoding}\n")).unwrap();
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        fs::create_dir(repo.join("sub")).unwrap();
+        fs::write(repo.join("sub/.gitattributes"), format!("*.txt working-tree-encoding={encoding}\n")).unwrap();
         let utf16: Vec<u8> = match encoding {
             "UTF-16LE" => "Test\n".encode_utf16().flat_map(u16::to_le_bytes).collect(),
             _ => "Test\n".encode_utf16().flat_map(u16::to_be_bytes).collect(),
         };
-        fs::write(repo.join("t.txt"), utf16).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        git(&repo, &["add", "-A"]);
+        let sample = repo.join("sub/t.txt");
+        fs::write(&sample, utf16).unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::File::options().write(true).open(sample).unwrap().set_modified(past).unwrap();
+        git(&repo, &["add", "sub/t.txt"]);
         git(&repo, &["commit", "-q", "-m", "one"]);
         roots.push(repo.display().to_string());
     }
-    let (le, be) = (fs::read(format!("{}/t.txt", roots[0])).unwrap(), fs::read(format!("{}/t.txt", roots[1])).unwrap());
+    let (le, be) =
+        (fs::read(format!("{}/sub/t.txt", roots[0])).unwrap(), fs::read(format!("{}/sub/t.txt", roots[1])).unwrap());
     assert!(le != be && le.len() == be.len());
     let opts = CompareOptions {
         includes: vec!["*.txt".into()],
@@ -406,7 +411,7 @@ fn worktree_blob_ids_do_not_hide_converted_bytes() {
         ignore_line_endings: false,
         ..CompareOptions::default()
     };
-    assert_eq!(status_of(&statuses(&roots[0], &roots[1], &opts), "t.txt"), Status::Different);
+    assert_eq!(status_of(&statuses(&roots[0], &roots[1], &opts), "sub/t.txt"), Status::Different);
 }
 
 /// Two names that are not valid UTF-8 must not merge into one under a replacement
@@ -1939,6 +1944,10 @@ fn unchanged_tracked_files_carry_their_index_id() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
+    // The test requires a repository that does not convert its working-tree bytes.
+    git(repo, &["config", "core.autocrlf", "false"]);
+    fs::write(repo.join(".git/no-attributes"), "").unwrap();
+    git(repo, &["config", "core.attributesFile", repo.join(".git/no-attributes").to_str().unwrap()]);
     write(repo, &[("a.txt", "one\n"), ("b.txt", "two\n"), ("sub/c.txt", "three\n")]);
     // Older than the index, so not racily clean.
     let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);

@@ -43,6 +43,47 @@ fn hunk_headers_follow_unified_diff() {
 }
 
 #[test]
+fn unified_diff_preserves_unterminated_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    for (before, after) in [("x\n", "x"), ("x", "x\n"), ("x", "x\ny\n"), ("x\ny\n", "x"), ("first\nend", "second\nend")]
+    {
+        fs::write(&a, before).unwrap();
+        fs::write(&b, after).unwrap();
+        let (code, diff) = parallax(&[a.to_str().unwrap(), b.to_str().unwrap()]);
+        assert_eq!(code, 1, "{diff}");
+        assert_eq!(diff.matches("\\ No newline at end of file").count(), 1, "{diff}");
+        let (_, hunk) = diff.split_once("\n@@").unwrap();
+        fs::write(dir.path().join("file.txt"), before).unwrap();
+        fs::write(dir.path().join("result.patch"), format!("--- a/file.txt\n+++ b/file.txt\n@@{hunk}")).unwrap();
+        let result =
+            Command::new("git").args(["apply", "--no-index", "result.patch"]).current_dir(dir.path()).output().unwrap();
+        assert!(result.status.success(), "{}\n{diff}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(fs::read(dir.path().join("file.txt")).unwrap(), after.as_bytes());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_compare_distinguishes_symlinks_from_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (link, regular) = (dir.path().join("link"), dir.path().join("regular"));
+    fs::write(dir.path().join("target"), "contents").unwrap();
+    fs::write(&regular, "target").unwrap();
+    std::os::unix::fs::symlink("target", &link).unwrap();
+    let paths = [link.to_str().unwrap(), regular.to_str().unwrap()];
+    let (code, output) = parallax(&paths);
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("File types differ"), "{output}");
+    let (code, output) = parallax(&[paths[0], paths[1], "--json"]);
+    assert_eq!(code, 1, "{output}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+        serde_json::json!({"identical": false, "kind": "type", "leftKind": "symlink", "rightKind": "file"})
+    );
+}
+
+#[test]
 fn dcm_odx_and_pdx_content_comparisons() {
     let fixture = |name: &str| {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../parallax-core/tests/fixtures/automotive").join(name)

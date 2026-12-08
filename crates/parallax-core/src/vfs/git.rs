@@ -5,7 +5,7 @@
 //! without walking them.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -132,9 +132,9 @@ impl IndexStat {
 
 /// Whether Git may store a working-tree file differently from its bytes on disk:
 /// `core.autocrlf`, or a `text`, `eol`, `crlf`, `filter`, `working-tree-encoding` or
-/// `ident` attribute in any attributes file that applies (the tracked
-/// `.gitattributes` files, `info/attributes`, `core.attributesFile` or the user's
-/// and the system's). Unset attributes (`-text`, `binary`) convert nothing.
+/// `ident` attribute in any attributes file that applies. This includes untracked
+/// `.gitattributes` in directories containing tracked paths, plus the repository,
+/// user and system attribute files. Unset attributes (`-text`, `binary`) convert nothing.
 fn may_convert<'a>(repo: &gix::Repository, tracked: impl Iterator<Item = &'a gix::bstr::BStr>) -> bool {
     let config = repo.config_snapshot();
     let autocrlf = config.string("core.autocrlf").map(|v| v.to_string().to_ascii_lowercase());
@@ -151,21 +151,33 @@ fn may_convert<'a>(repo: &gix::Repository, tracked: impl Iterator<Item = &'a gix
     if let Some(prefix) = gix::path::env::installation_config_prefix() {
         files.push(prefix.join("gitattributes"));
     }
-    if let Some(workdir) = repo.workdir() {
-        files.push(workdir.join(".gitattributes"));
-        for path in tracked {
-            if path == ".gitattributes" || path.ends_with(b"/.gitattributes") {
-                match gix::path::from_bstr(path) {
-                    Ok(path) => files.push(workdir.join(path)),
-                    Err(_) => return true,
-                }
+    if files.iter().any(|path| attributes_file_may_convert(path, false)) {
+        return true;
+    }
+    let Some(workdir) = repo.workdir() else { return false };
+    let mut directories = HashSet::new();
+    for path in tracked {
+        let Ok(path) = gix::path::from_bstr(path) else { return true };
+        // Git falls back to the index if a tracked attributes file is missing.
+        if path.file_name().is_some_and(|name| name == ".gitattributes")
+            && attributes_file_may_convert(&workdir.join(&path), true)
+        {
+            return true;
+        }
+        for dir in path.ancestors().skip(1) {
+            if !directories.insert(dir.to_path_buf()) {
+                break;
             }
         }
     }
-    files.iter().any(|path| match std::fs::read(path) {
+    directories.iter().any(|dir| attributes_file_may_convert(&workdir.join(dir).join(".gitattributes"), false))
+}
+
+fn attributes_file_may_convert(path: &Path, fallback_to_index: bool) -> bool {
+    match std::fs::read(path) {
         Ok(data) => attributes_convert(&String::from_utf8_lossy(&data)),
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-    })
+        Err(e) => fallback_to_index || e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Whether a `.gitattributes` text sets or defines any attribute that converts
