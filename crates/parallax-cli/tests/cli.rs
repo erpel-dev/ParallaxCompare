@@ -56,8 +56,12 @@ fn unified_diff_preserves_unterminated_lines() {
         let (_, hunk) = diff.split_once("\n@@").unwrap();
         fs::write(dir.path().join("file.txt"), before).unwrap();
         fs::write(dir.path().join("result.patch"), format!("--- a/file.txt\n+++ b/file.txt\n@@{hunk}")).unwrap();
-        let result =
-            Command::new("git").args(["apply", "--no-index", "result.patch"]).current_dir(dir.path()).output().unwrap();
+        // Compare the patch's bytes independently of Git for Windows' CRLF conversion.
+        let result = Command::new("git")
+            .args(["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--no-index", "result.patch"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
         assert!(result.status.success(), "{}\n{diff}", String::from_utf8_lossy(&result.stderr));
         assert_eq!(fs::read(dir.path().join("file.txt")).unwrap(), after.as_bytes());
     }
