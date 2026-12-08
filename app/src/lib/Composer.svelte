@@ -10,7 +10,7 @@
 </script>
 
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { commentHtml } from "./markdown";
   import { unsent } from "./prConversation.svelte";
 
@@ -40,8 +40,12 @@
     onCancel: () => void;
   } = $props();
 
+  // Where this composer's text is kept: fixed when it is made. A composer for
+  // other lines is another composer (see the {#key} around it), so a text is
+  // never written over the draft of the lines it was not written for.
   // svelte-ignore state_referenced_locally
-  let text = $state(unsent.get(url, target) || initial);
+  const draft = { url, target };
+  let text = $state(untrack(() => unsent.get(draft.url, draft.target) || initial));
   let preview = $state(false);
   let area = $state<HTMLTextAreaElement>();
   const empty = $derived(!text.trim());
@@ -49,12 +53,13 @@
   $effect(() => {
     if (autofocus) tick().then(() => area?.focus());
   });
-  $effect(() => unsent.set(url, target, text));
+  $effect(() => unsent.set(draft.url, draft.target, text));
 
   async function run(action: ComposerAction) {
     if (empty || busy) return;
-    if (await action.run(text)) {
-      unsent.set(url, target, "");
+    const submitted = text;
+    if (await action.run(submitted) && text === submitted && unsent.get(draft.url, draft.target) === submitted) {
+      unsent.set(draft.url, draft.target, "");
       text = "";
     }
   }
@@ -78,7 +83,7 @@
   }
 
   function cancel() {
-    unsent.set(url, target, "");
+    unsent.set(draft.url, draft.target, "");
     text = "";
     onCancel();
   }

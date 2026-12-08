@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::rst::{LITERAL_DIRECTIVES, reflow};
+use super::rst::{LITERAL_DIRECTIVES, reflow, section_title};
 use crate::{Error, Result};
 
 /// Directive names of the default need types.
@@ -125,11 +125,9 @@ pub fn parse_rst(text: &str) -> (Vec<Need>, Vec<Extension>) {
 struct Found {
     needs: Vec<Need>,
     extensions: Vec<Extension>,
-    /// Outside any need, for each need: the non-need block it sits in (`0` for the
-    /// document itself, else the block's number in document order) and its id or
-    /// title. Sorted, so that reordering needs inside one block is no change, while
-    /// moving a need into another admonition or container is.
-    placement: Vec<(usize, String)>,
+    /// For each outer need: its block, section and id or title. Sorted so that
+    /// reordering needs within a section or container is no change.
+    placement: Vec<(usize, usize, String)>,
     /// The text outside the needs: the document with every need and `needextend`
     /// block left out, reflowed.
     rest: String,
@@ -140,7 +138,7 @@ struct Found {
 struct Walk {
     needs: Vec<Need>,
     extensions: Vec<Extension>,
-    placement: Vec<(usize, String)>,
+    placement: Vec<(usize, usize, String)>,
     /// Non-need blocks met outside any need so far, to number them.
     blocks: usize,
     /// Leave a `↳ id` pointer where a need is taken out even outside any need, as
@@ -173,6 +171,7 @@ fn parse_rst_with_rest(text: &str) -> Found {
 fn collect(lines: &[&str], parent: Option<&str>, block: usize, walk: &mut Walk) -> Vec<String> {
     let mut rest = Vec::new();
     let mut i = 0;
+    let mut section = 0;
     // Inside a literal block after `::`: lines indented deeper than this are text.
     let mut literal: Option<usize> = None;
     while i < lines.len() {
@@ -185,6 +184,18 @@ fn collect(lines: &[&str], parent: Option<&str>, block: usize, walk: &mut Walk) 
                 continue;
             }
             literal = None;
+        }
+        if parent.is_none()
+            && block == 0
+            && indent == 0
+            && (i == 0 || lines[i - 1].is_empty())
+            && let Some((_, _, over)) = section_title(&lines[i..])
+        {
+            section += 1;
+            let end = i + 2 + usize::from(over);
+            rest.extend(lines[i..end].iter().map(|l| l.to_string()));
+            i = end;
+            continue;
         }
         let Some((name, argument)) = directive(line.trim_start()) else {
             if line.ends_with("::") {
@@ -280,7 +291,7 @@ fn collect(lines: &[&str], parent: Option<&str>, block: usize, walk: &mut Walk) 
                 content: reflow(&own.join("\n")).trim_end().to_string(),
             });
             if parent.is_none() {
-                walk.placement.push((block, name_of.clone()));
+                walk.placement.push((block, section, name_of.clone()));
             }
             if parent.is_some() || walk.pointers {
                 rest.push(format!("{}↳ {name_of}", " ".repeat(indent)));
@@ -549,15 +560,15 @@ Requirements
     #[test]
     fn moved_and_rewrapped_needs_are_the_same() {
         let moved = "\
+Requirements
+=================
+
 .. impl:: Login form
    :links: REQ_001,SPEC_001
    :id: IMPL_001
 
    Implemented in
    ``login.py``.
-
-Requirements
-=================
 
 .. story:: Without a default type
    :id: ST_9
@@ -586,6 +597,17 @@ Requirements
         let changed = moved.replace(":status: open", ":status: done");
         assert!(!same_rst_needs(RST, &changed));
         assert!(!rst_has_needs("Just text.\n\n.. note:: Hi\n"));
+    }
+
+    #[test]
+    fn needs_cannot_change_sections() {
+        let need = |id: &str| format!(".. req:: {id}\n   :id: {id}\n\n");
+        let doc = |a: &str, b: &str, c: &str| {
+            format!("Safety\n======\n\n{}{}=======\nComfort\n=======\n\n{}", need(a), need(b), need(c))
+        };
+        let base = doc("A", "B", "C");
+        assert!(same_rst_needs(&base, &doc("B", "A", "C")));
+        assert!(!same_rst_needs(&base, &doc("C", "B", "A")));
     }
 
     /// Text outside the needs is part of the document: changing it is a

@@ -43,6 +43,51 @@ fn hunk_headers_follow_unified_diff() {
 }
 
 #[test]
+fn unified_diff_preserves_unterminated_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    for (before, after) in [("x\n", "x"), ("x", "x\n"), ("x", "x\ny\n"), ("x\ny\n", "x"), ("first\nend", "second\nend")]
+    {
+        fs::write(&a, before).unwrap();
+        fs::write(&b, after).unwrap();
+        let (code, diff) = parallax(&[a.to_str().unwrap(), b.to_str().unwrap()]);
+        assert_eq!(code, 1, "{diff}");
+        assert_eq!(diff.matches("\\ No newline at end of file").count(), 1, "{diff}");
+        let (_, hunk) = diff.split_once("\n@@").unwrap();
+        fs::write(dir.path().join("file.txt"), before).unwrap();
+        fs::write(dir.path().join("result.patch"), format!("--- a/file.txt\n+++ b/file.txt\n@@{hunk}")).unwrap();
+        // Compare the patch's bytes independently of Git for Windows' CRLF conversion.
+        let result = Command::new("git")
+            .args(["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--no-index", "result.patch"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}\n{diff}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(fs::read(dir.path().join("file.txt")).unwrap(), after.as_bytes());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_compare_distinguishes_symlinks_from_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (link, regular) = (dir.path().join("link"), dir.path().join("regular"));
+    fs::write(dir.path().join("target"), "contents").unwrap();
+    fs::write(&regular, "target").unwrap();
+    std::os::unix::fs::symlink("target", &link).unwrap();
+    let paths = [link.to_str().unwrap(), regular.to_str().unwrap()];
+    let (code, output) = parallax(&paths);
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("File types differ"), "{output}");
+    let (code, output) = parallax(&[paths[0], paths[1], "--json"]);
+    assert_eq!(code, 1, "{output}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+        serde_json::json!({"identical": false, "kind": "type", "leftKind": "symlink", "rightKind": "file"})
+    );
+}
+
+#[test]
 fn dcm_odx_and_pdx_content_comparisons() {
     let fixture = |name: &str| {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../parallax-core/tests/fixtures/automotive").join(name)
@@ -255,4 +300,106 @@ fn control_characters_in_names_are_visible() {
     fs::write(b.path().join("tab\there.txt"), "x").unwrap();
     let (_, out) = parallax(&[a.path().to_str().unwrap(), b.path().to_str().unwrap()]);
     assert!(out.contains("← new␊line.txt") && out.contains("→ tab␉here.txt"), "{out}");
+}
+
+/// A merge result that cannot be written in full leaves the previous output as it was.
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_merge_write_keeps_previous_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+    let text = "a line of text to merge\n".repeat(64); // 1.5 KB, over the 512-byte limit below
+    for n in ["base", "local", "remote"] {
+        fs::write(p(n), &text).unwrap();
+    }
+    fs::write(p("out"), "previous result\n").unwrap();
+    // Ignore SIGXFSZ so that writing past the limit fails with EFBIG instead of killing.
+    let out = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" merge \"$@\""])
+        .args([env!("CARGO_BIN_EXE_parallax"), &p("base"), &p("local"), &p("remote"), "-o", &p("out")])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(p("out")).unwrap(), "previous result\n");
+    let leftovers: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(leftovers.len(), 4, "no temporary file is left behind: {leftovers:?}");
+}
+
+/// Bytes the encoding cannot read survive a merge that leaves them alone, and a
+/// merge that would have to decode them is refused instead of changing them.
+#[test]
+fn merge_keeps_bytes_it_cannot_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+    let odd: &[u8] = b"\xff\xfeA\x00X"; // UTF-16LE: BOM, "A", half a code unit
+    for n in ["base", "local", "remote"] {
+        fs::write(p(n), odd).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_parallax"))
+        .args(["merge", &p("base"), &p("local"), &p("remote")])
+        .output()
+        .unwrap();
+    assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(0), odd));
+
+    let remote: Vec<u8> = "\u{feff}B\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    fs::write(p("remote"), remote).unwrap();
+    fs::write(p("base"), b"\xff\xfeC\x00").unwrap();
+    let (code, _, err) = merge(&[&p("base"), &p("local"), &p("remote")]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("the local version has bytes its encoding cannot read"), "{err}");
+}
+
+fn json_of(out: &str) -> serde_json::Value {
+    serde_json::from_str(out).unwrap_or_else(|e| panic!("not JSON ({e}): {out:?}"))
+}
+
+/// `--strict-eol` counts for two files as it does for two folders, in JSON too.
+#[test]
+fn direct_compare_honours_strict_eol() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    fs::write(&a, "x\n").unwrap();
+    fs::write(&b, "x\r\n").unwrap();
+    let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+    assert_eq!(parallax(&[a, b]).0, 0);
+    let (code, out) = parallax(&[a, b, "--strict-eol"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("only in line endings"), "{out}");
+    let (code, out) = parallax(&[a, b, "--strict-eol", "--json"]);
+    assert_eq!((code, &json_of(&out)["identical"]), (1, &serde_json::Value::Bool(false)));
+    assert_eq!(json_of(&parallax(&[a, b, "--json"]).1)["identical"], true);
+}
+
+/// Every direct comparison prints one JSON document with `--json`.
+#[test]
+fn direct_compare_json_is_always_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+    fs::write(p("t.txt"), "ab").unwrap();
+    fs::write(p("b.bin"), b"\0\x01").unwrap();
+    let (code, out) = parallax(&[&p("t.txt"), &p("t.txt"), "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(json_of(&out)["identical"], true);
+    let (code, out) = parallax(&[&p("t.txt"), &p("b.bin"), "--json"]);
+    assert_eq!(code, 1);
+    let value = json_of(&out);
+    assert_eq!((value["kind"].as_str(), value["identical"].as_bool()), (Some("binary"), Some(false)));
+}
+
+/// With `--metadata`, permissions count for files whose content is only similar too.
+#[cfg(unix)]
+#[test]
+fn direct_metadata_compare_covers_similar_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    fs::write(&a, "x\n").unwrap();
+    fs::write(&b, "x\r\n").unwrap();
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&b, fs::Permissions::from_mode(0o644)).unwrap();
+    let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+    assert_eq!(parallax(&[a, b]).0, 0);
+    let (code, out) = parallax(&[a, b, "--metadata"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("other permissions"), "{out}");
 }

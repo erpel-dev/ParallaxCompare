@@ -707,6 +707,17 @@ impl<'a> Engine<'a> {
                 self.control.files_done.fetch_add(1, Ordering::Relaxed);
                 node.status = self.compare_archive_files(rel, l, r)?;
                 node.set_unexpanded(true);
+                // Compared as a file, it is checked as a file: equal bytes with other
+                // permissions or times are different when metadata counts.
+                if self.opts.compare_metadata
+                    && node.status == Status::Same
+                    && let Some(change) = metadata_change(l, r)
+                {
+                    node.status = Status::Different;
+                    node.set_message(Some(change));
+                    self.counters.different.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
                 let counter = if node.status == Status::Same { &self.counters.same } else { &self.counters.different };
                 counter.fetch_add(1, Ordering::Relaxed);
                 if node.status == Status::Different {
@@ -910,6 +921,11 @@ impl<'a> Engine<'a> {
     /// the active rules consider the content equal.
     fn compare_files(&self, lrel: &str, rrel: &str, l: &Entry, r: &Entry) -> Result<(Status, Option<&'static str>)> {
         let (status, reason) = self.compare_data(lrel, rrel, l, r)?;
+        if status == Status::Same
+            && let Some(change) = self.schema_change(lrel, rrel, l, r)?
+        {
+            return Ok((Status::Different, Some(change)));
+        }
         if self.opts.compare_metadata
             && matches!(status, Status::Same | Status::Similar)
             && let Some(change) = metadata_change(l, r)
@@ -917,6 +933,30 @@ impl<'a> Engine<'a> {
             return Ok((Status::Different, Some(change)));
         }
         Ok((status, reason))
+    }
+
+    /// For FlatBuffers data with a schema beside it on both sides, when the bytes are
+    /// the same: whether the schemas read them differently, as the file view does.
+    /// The same bytes under another schema are other data.
+    fn schema_change(&self, lrel: &str, rrel: &str, l: &Entry, r: &Entry) -> Result<Option<&'static str>> {
+        if l.kind != EntryKind::File
+            || r.kind != EntryKind::File
+            || !self.opts.compare_contents
+            || self.opts.mode == CompareMode::Quick
+            || !convert::flatbuffers::has_schema(self.left, lrel)
+            || !convert::flatbuffers::has_schema(self.right, rrel)
+        {
+            return Ok(None);
+        }
+        let data = self.read_checked(self.left, lrel, l)?;
+        let left = convert::flatbuffers::data(self.left, lrel, &data, None);
+        let right = convert::flatbuffers::data(self.right, rrel, &data, None);
+        let differ = match (left, right) {
+            (Ok(a), Ok(b)) => a != b,
+            (Err(_), Err(_)) => false,
+            _ => true,
+        };
+        Ok(differ.then_some("same bytes, but the FlatBuffers schemas beside them read them differently"))
     }
 
     /// The content part of [`compare_files`](Self::compare_files).
@@ -1095,10 +1135,13 @@ impl<'a> Engine<'a> {
 }
 
 /// How two files of equal content differ in their metadata, if they do: their
-/// permission bits (only the executable bit against Git) or modification times.
+/// permission bits (only the executable bit against a Git revision) or
+/// modification times.
 pub fn metadata_change(l: &Entry, r: &Entry) -> Option<&'static str> {
     if let (Some(a), Some(b)) = (l.mode, r.mode) {
-        let git = [l, r].iter().any(|e| matches!(e.quick_id, Some(QuickId::GitOid(_))));
+        // An entry of a Git tree knows only the executable bit, and has no time. A
+        // clean worktree file carries a blob id too, but its full mode from disk.
+        let git = [l, r].iter().any(|e| matches!(e.quick_id, Some(QuickId::GitOid(_))) && e.mtime.is_none());
         if git && (a & 0o111 != 0) != (b & 0o111 != 0) {
             return Some("same content, but executable on one side only");
         }
@@ -1384,6 +1427,11 @@ mod tests {
         assert_eq!(
             metadata_change(&file(0o755, Some(10), false), &file(0o644, None, true)),
             Some("same content, but executable on one side only")
+        );
+        // A clean worktree file has a blob id, but all its permission bits count.
+        assert_eq!(
+            metadata_change(&file(0o644, Some(10), true), &file(0o600, Some(10), false)),
+            Some("same content, but other permissions")
         );
     }
 

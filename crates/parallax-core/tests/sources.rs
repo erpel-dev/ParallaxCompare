@@ -124,6 +124,16 @@ fn flatbuffers_sidecars_work_in_folders_archives_and_git_revisions() {
     );
     fs::write(b.join("config.bin"), changed).unwrap();
     assert_eq!(status_of(&statuses(a.to_str().unwrap(), b.to_str().unwrap(), &opts), "config.bin"), Status::Different);
+    // The same bytes under another schema: other data, as in the file view.
+    fs::write(b.join("config.bin"), original).unwrap();
+    fs::write(b.join("config.bfbs"), include_bytes!("fixtures/score/config-expanded.bfbs")).unwrap();
+    let only_bin = CompareOptions { includes: vec!["*.bin".into()], ..Default::default() };
+    assert_eq!(
+        status_of(&statuses(a.to_str().unwrap(), b.to_str().unwrap(), &only_bin), "config.bin"),
+        Status::Different
+    );
+    fs::write(b.join("config.bfbs"), schema).unwrap();
+    assert_eq!(status_of(&statuses(a.to_str().unwrap(), b.to_str().unwrap(), &only_bin), "config.bin"), Status::Same);
 
     let zip = |data: &[u8]| {
         let mut cursor = std::io::Cursor::new(Vec::new());
@@ -365,6 +375,124 @@ fn git_branches() {
     let entries = l.vfs.list("assets.zip").unwrap();
     assert_eq!(entries[0].name, "logo.svg");
     assert_eq!(l.vfs.stat("assets.zip").unwrap().kind, EntryKind::Archive);
+}
+
+/// A clean index entry names the bytes Git stores, not those on disk: two
+/// worktrees that check out the same blob in other encodings are different.
+#[test]
+fn worktree_blob_ids_do_not_hide_converted_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut roots = Vec::new();
+    for (name, encoding) in [("le", "UTF-16LE"), ("be", "UTF-16BE")] {
+        let repo = dir.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
+        fs::create_dir(repo.join("sub")).unwrap();
+        fs::write(repo.join("sub/.gitattributes"), format!("*.txt working-tree-encoding={encoding}\n")).unwrap();
+        let utf16: Vec<u8> = match encoding {
+            "UTF-16LE" => "Test\n".encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            _ => "Test\n".encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        };
+        let sample = repo.join("sub/t.txt");
+        fs::write(&sample, utf16).unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::File::options().write(true).open(sample).unwrap().set_modified(past).unwrap();
+        git(&repo, &["add", "sub/t.txt"]);
+        git(&repo, &["commit", "-q", "-m", "one"]);
+        roots.push(repo.display().to_string());
+    }
+    let (le, be) =
+        (fs::read(format!("{}/sub/t.txt", roots[0])).unwrap(), fs::read(format!("{}/sub/t.txt", roots[1])).unwrap());
+    assert!(le != be && le.len() == be.len());
+    let opts = CompareOptions {
+        includes: vec!["*.txt".into()],
+        compare_contents: false,
+        ignore_line_endings: false,
+        ..CompareOptions::default()
+    };
+    assert_eq!(status_of(&statuses(&roots[0], &roots[1], &opts), "sub/t.txt"), Status::Different);
+}
+
+/// Two names that are not valid UTF-8 must not merge into one under a replacement
+/// character, hiding a change: the folder is an error, in revisions and the index.
+#[cfg(target_os = "linux")]
+#[test]
+fn git_names_that_are_not_utf8_are_errors() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    let sub = repo.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let (bad, odd) = (std::ffi::OsStr::from_bytes(b"\x80.txt"), "\u{FFFD}.txt");
+    fs::write(sub.join(bad), "one\n").unwrap();
+    fs::write(sub.join(odd), "same\n").unwrap();
+    fs::write(repo.join("ok.txt"), "ok\n").unwrap();
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "-m", "one"]);
+    fs::write(sub.join(bad), "two\n").unwrap();
+    git(repo, &["commit", "-q", "-am", "two"]);
+    let path = repo.display().to_string();
+    for (left, right) in
+        [(format!("{path}@HEAD~1"), format!("{path}@HEAD")), (format!("{path}@HEAD"), format!("{path}@~staged"))]
+    {
+        let list = statuses(&left, &right, &CompareOptions::default());
+        assert_eq!(status_of(&list, "sub"), Status::Error, "{left} / {right}: {list:?}");
+        assert_eq!(status_of(&list, "ok.txt"), Status::Same);
+    }
+}
+
+/// Every byte of a symlink target counts, also those that are not UTF-8, and a
+/// copy keeps them.
+#[cfg(unix)]
+#[test]
+fn symlink_targets_keep_their_bytes() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    for (side, target) in [(&a, b"\x80"), (&b, b"\x81")] {
+        fs::create_dir(side).unwrap();
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), side.join("link")).unwrap();
+    }
+    let (left, right) = (a.display().to_string(), b.display().to_string());
+    assert_eq!(status_of(&statuses(&left, &right, &CompareOptions::default()), "link"), Status::Different);
+    let (l, r) = open_pair(&SourceSpec::parse(&left), &SourceSpec::parse(&right), SourceOptions::default(), false)
+        .expect("sources open");
+    copy(&l, &r, "link").unwrap();
+    assert_eq!(fs::read_link(b.join("link")).unwrap().into_os_string().into_vec(), b"\x80");
+    assert_eq!(status_of(&statuses(&left, &right, &CompareOptions::default()), "link"), Status::Same);
+}
+
+/// A file copied out of a Git revision is executable exactly when Git says it
+/// is, also when it replaces a file that was not (or was).
+#[cfg(unix)]
+#[test]
+fn copying_from_a_revision_keeps_the_executable_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, out) = (dir.path().join("repo"), dir.path().join("out"));
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    write(&repo, &[("run.sh", "#!/bin/sh\necho new\n"), ("data.txt", "new\n")]);
+    fs::set_permissions(repo.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    write(&out, &[("run.sh", "old\n"), ("data.txt", "old\n")]);
+    fs::set_permissions(out.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(out.join("data.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    let (from, to) = open_pair(
+        &SourceSpec::parse(&format!("{}@HEAD", repo.display())),
+        &SourceSpec::parse(&out.display().to_string()),
+        SourceOptions::default(),
+        false,
+    )
+    .unwrap();
+    copy(&from, &to, "run.sh").unwrap();
+    copy(&from, &to, "data.txt").unwrap();
+    let mode = |name: &str| fs::metadata(out.join(name)).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode("run.sh"), mode("data.txt")), (0o755, 0o644));
+    assert_eq!(fs::read_to_string(out.join("run.sh")).unwrap(), "#!/bin/sh\necho new\n");
 }
 
 #[test]
@@ -1455,6 +1583,19 @@ fn permissions_and_times_count_when_asked() {
     };
     assert_eq!(message("run.sh"), (Status::Different, Some("same content, but other permissions".into())));
     assert_eq!(message("data.txt"), (Status::Different, Some("same content, but another modification time".into())));
+
+    // An archive left closed is compared as a file, its permissions too.
+    let zip = zip_bytes(&[("x.txt", "x")]);
+    for (dir, mode) in [(a.path(), 0o644), (b.path(), 0o600)] {
+        fs::write(dir.join("pack.zip"), &zip).unwrap();
+        fs::set_permissions(dir.join("pack.zip"), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let closed = CompareOptions { open_archives: false, ..Default::default() };
+    assert_eq!(status_of(&statuses(&left, &right, &closed), "pack.zip"), Status::Same);
+    let closed_backup = CompareOptions { compare_metadata: true, ..closed };
+    let result = compare::compare(&l, &r, &closed_backup, &Control::default()).unwrap();
+    let node = result.root.children().iter().find(|n| n.name() == "pack.zip").unwrap();
+    assert_eq!((node.status, node.message()), (Status::Different, Some("same content, but other permissions")));
 }
 
 #[cfg(unix)]
@@ -1803,6 +1944,10 @@ fn unchanged_tracked_files_carry_their_index_id() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     git(repo, &["init", "-q", "-b", "main"]);
+    // The test requires a repository that does not convert its working-tree bytes.
+    git(repo, &["config", "core.autocrlf", "false"]);
+    fs::write(repo.join(".git/no-attributes"), "").unwrap();
+    git(repo, &["config", "core.attributesFile", repo.join(".git/no-attributes").to_str().unwrap()]);
     write(repo, &[("a.txt", "one\n"), ("b.txt", "two\n"), ("sub/c.txt", "three\n")]);
     // Older than the index, so not racily clean.
     let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);

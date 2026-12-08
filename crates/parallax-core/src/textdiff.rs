@@ -169,10 +169,19 @@ pub fn diff_docs(left: &TextDoc, right: &TextDoc, opts: &DiffOptions) -> TextDif
     let mut rows = Vec::with_capacity(left.len().max(right.len()));
     let mut stats = DiffStats::default();
     let (mut l, mut r) = (0u32, 0u32);
+    let left_terminated = left.ends_with_newline();
+    let right_terminated = right.ends_with_newline();
     let push_equal = |rows: &mut Vec<Row>, stats: &mut DiffStats, until_l: u32, l: &mut u32, r: &mut u32| {
         while *l < until_l {
             let (a, b) = (left.line(*l as usize), right.line(*r as usize));
-            let kind = if a == b {
+            // A line without a terminator changes when it gains one, even if an
+            // insertion means it is only the last line on one side of the diff.
+            let left_unterminated = *l as usize + 1 == left.len() && !left_terminated;
+            let right_unterminated = *r as usize + 1 == right.len() && !right_terminated;
+            let kind = if left_unterminated != right_unterminated {
+                stats.changed += 1;
+                RowKind::Changed
+            } else if a == b {
                 RowKind::Equal
             } else if !opts.keyed || same_member(a, b, opts) {
                 stats.minor += 1;
@@ -208,17 +217,6 @@ pub fn diff_docs(left: &TextDoc, right: &TextDoc, opts: &DiffOptions) -> TextDif
         r += m;
     }
     push_equal(&mut rows, &mut stats, left.len() as u32, &mut l, &mut r);
-    // A final newline on one side only is a difference too, or it could not be copied.
-    if let Some(last) = rows.last_mut()
-        && matches!(last.kind, RowKind::Equal | RowKind::Minor)
-        && left.ends_with_newline() != right.ends_with_newline()
-    {
-        if last.kind == RowKind::Minor {
-            stats.minor -= 1;
-        }
-        last.kind = RowKind::Changed;
-        stats.changed += 1;
-    }
 
     let mut sections = Vec::new();
     let mut open: Option<u32> = None;

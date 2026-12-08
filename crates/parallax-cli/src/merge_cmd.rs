@@ -148,7 +148,20 @@ fn merge_bytes(
             bail!("the {name} version is binary; binary files cannot be merged line by line");
         }
     }
-    let (b, l, r) = (text::decode(base), text::decode(local), text::decode(remote));
+    // Where one side made no change, the result is the other side, byte for byte, as
+    // with Git: nothing is decoded and encoded again.
+    if local == remote || base == remote {
+        return Ok((local.to_vec(), 0));
+    }
+    if base == local {
+        return Ok((remote.to_vec(), 0));
+    }
+    let decode = |name: &str, data: &[u8]| {
+        text::decode_exact(data).with_context(|| {
+            format!("the {name} version has bytes its encoding cannot read; merging would change them")
+        })
+    };
+    let (b, l, r) = (decode("base", base)?, decode("local", local)?, decode("remote", remote)?);
     let (mut merged, mut conflicts) = merge::merge_text(&b.text, &l.text, &r.text, opts);
     if let Some((engine, name)) = syntax {
         // The engine gets the decoded text, so any encoding works; the result is
@@ -185,7 +198,7 @@ pub fn run(cli: &MergeCli) -> Result<bool> {
     let (data, conflicts) =
         merge_bytes(&read_source(base)?, &read_source(local)?, &read_source(remote)?, &cli.options(labels), syntax)?;
     match &cli.output {
-        Some(path) => std::fs::write(path, &data).with_context(|| format!("writing {}", path.display()))?,
+        Some(path) => write_output(path, &data)?,
         None => std::io::stdout().write_all(&data)?,
     }
     if conflicts > 0 {
@@ -218,7 +231,7 @@ fn merge_repo(cli: &MergeCli, dir: &std::path::Path) -> Result<bool> {
                 match merge_bytes(&base, &read(local)?, &read(remote)?, &opts, syntax) {
                     Ok((data, 0)) => {
                         let path = state.workdir.join(&file.path);
-                        std::fs::write(&path, data).with_context(|| format!("writing {}", path.display()))?;
+                        write_output(&path, &data)?;
                         "merged, not staged".to_string()
                     }
                     Ok((_, n)) => {
@@ -239,6 +252,13 @@ fn merge_repo(cli: &MergeCli, dir: &std::path::Path) -> Result<bool> {
         println!("  {}  {outcome}", file.path);
     }
     Ok(clean)
+}
+
+/// Writes a merge result through a temporary file renamed over the output, so a
+/// failed write (a full disk, a file size limit) leaves the previous output intact.
+fn write_output(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    parallax_core::vfs::local::replace_file(path, data, None, None)
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 fn describe(kind: ConflictKind) -> &'static str {

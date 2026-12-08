@@ -158,6 +158,14 @@ pub fn decode(data: &[u8]) -> TextDoc {
     TextDoc { text, lines, encoding: encoding.name(), bom: bom_len > 0, line_ending, newline }
 }
 
+/// [`decode`], but only when the text encodes back to exactly `data`: not for data
+/// with bytes its encoding cannot read (they would come back as U+FFFD), which
+/// anything written from the text would change.
+pub fn decode_exact(data: &[u8]) -> Option<TextDoc> {
+    let doc = decode(data);
+    (doc.encode().ok().as_deref() == Some(data)).then_some(doc)
+}
+
 /// Line ranges, the line ending style, and the most common terminator.
 fn split_lines(text: &str) -> (Vec<Range<usize>>, LineEnding, &'static str) {
     let bytes = text.as_bytes();

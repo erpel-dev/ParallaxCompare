@@ -101,6 +101,9 @@
   let finishExpand;
   let nextPairs;
   let finishPairs;
+  let finishPrWrite;
+  const pullRequest = { url: "https://github.com/example/project/pull/42", number: 42, title: "Draft test" };
+  const checks = { passed: 0, failed: 0, pending: 0 };
 
   function emitPaths(paths) {
     for (const handler of listeners.get("paths-changed") ?? []) {
@@ -112,7 +115,18 @@
   const commands = {
     app_info: () => ({ version: "0.0.0", revision: "test", os: "linux", arch: "x86_64", tempDir: "/tmp" }),
     startup_request: () => ({ kind: "compare", left: { type: "local", path: "/work/left" }, right: { type: "local", path: "/work/right" }, mergeBase: false }),
-    open_session: ({ left, right }) => ({
+    pull_request_tools: () => ({ host: "github.com", git: { state: "ok", detail: "git" }, gh: { state: "ok", detail: "gh" }, account: null }),
+    resolve_pull_request: () => ({ ...pullRequest, left: { type: "gitRev", repo: "/work/left", rev: "base" }, right: { type: "gitRev", repo: "/work/right", rev: "head" } }),
+    pull_request_conversation: () => ({ ...pullRequest, state: "OPEN", head: "head", pinnedHead: "head", reviews: [], comments: [], threads: [], annotations: [], checks, truncated: false, id: "pr42", viewer: "reviewer", canComment: true, own: false, review: null, files: {} }),
+    pull_request_checks: () => ({ checks, annotations: [], checksTruncated: false, annotationsTruncated: false }),
+    pull_request_files: () => ({ files: { "mixed/changed.txt": { left: [[1, 2]], right: [[1, 2]] } }, truncated: false }),
+    pull_request_write: () => new Promise((resolve) => (finishPrWrite = resolve)),
+    open_session: ({ left, right }) => left.type === "gitRev" ? ({
+      id: 5,
+      left: { ...source(left.repo), rev: left.rev, writable: false },
+      right: { ...source(right.repo), rev: right.rev, writable: false },
+      isFile: false,
+    }) : ({
       id: left.path === "/work/left" ? 1 : 3,
       left: source(left.path),
       right: source(right.path),
@@ -207,6 +221,7 @@
     holdNextPairs() { nextPairs = "hold"; },
     failNextPairs() { nextPairs = "fail"; },
     finishPairs() { finishPairs(); },
+    finishPrWrite() { finishPrWrite(); },
     touch(path) { emitPaths([path]); },
     changeFile(path) {
       find(path).status = "different";

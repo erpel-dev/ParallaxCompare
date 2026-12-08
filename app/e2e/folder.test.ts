@@ -71,6 +71,46 @@ const waitForCount = (command: string, count: number) => page.waitForFunction(
 const filter = (label: string) => page.locator('button[aria-pressed]').filter({ hasText: label });
 const statusLine = () => page.locator('.status').innerText();
 
+test('PR line drafts survive target switches and edits during submission', async () => {
+  const url = 'https://github.com/example/project/pull/42';
+  await page.getByTitle('New comparison (Ctrl+T)').click();
+  await page.getByRole('textbox', { name: 'Left path' }).fill(url);
+  await page.getByRole('button', { name: /Resolve PR/ }).click();
+  await page.getByRole('button', { name: /Compare PR/ }).click();
+  await row('changed.txt').dblclick();
+
+  const openDraft = async (line: string) => {
+    await page.locator('.code[data-side="right"]').getByText(line, { exact: true }).click();
+    await page.keyboard.press('c');
+    const draft = page.getByRole('textbox', { name: /New comment on right line/ });
+    await draft.waitFor();
+    return draft;
+  };
+  const saved = (line: number) => page.evaluate(([url, line]) => localStorage.getItem(`parallax.prText:${url}:new:mixed/changed.txt:right:${line}-${line}`), [url, line] as const);
+  const send = async (attempt: number) => {
+    await page.getByRole('button', { name: 'Comment now' }).click();
+    await waitForCount('pull_request_write', attempt);
+  };
+  const finish = async () => {
+    await page.evaluate(() => (window as any).__backend.finishPrWrite());
+    await page.getByRole('textbox', { name: /New comment on right line/ }).waitFor({ state: 'hidden' });
+  };
+
+  await (await openDraft('shared')).fill('first line draft');
+  await (await openDraft('needle')).fill('second line draft');
+  assert.equal(await (await openDraft('shared')).inputValue(), 'first line draft');
+  await send(1);
+  await finish();
+  assert.equal(await saved(1), null);
+  assert.equal(await (await openDraft('needle')).inputValue(), 'second line draft');
+  await send(2);
+  await page.getByRole('textbox', { name: /New comment on right line/ }).fill('edited while posting');
+  await finish();
+  assert.equal(await saved(2), 'edited while posting');
+  assert.equal(await (await openDraft('needle')).inputValue(), 'edited while posting');
+  assert.deepEqual((await calls('pull_request_write')).map((call) => call.change.body), ['first line draft', 'second line draft']);
+});
+
 test('switching from AUTOSAR structure to ECUC values drops the old row selection', async () => {
   await page.goto(origin + '/?arxml');
   await row('metadata.arxml').dblclick();
