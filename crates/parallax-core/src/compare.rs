@@ -1429,13 +1429,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_budget_includes_the_root_and_clips_only_the_last_listing() {
-        let control = Control::with_partial_limit(4);
-        assert_eq!(control.reserve_preview(2), 2);
-        assert_eq!(control.reserve_preview(5), 2);
-        assert_eq!(control.reserve_preview(1), 0);
-        assert_eq!(control.preview_entries(), 4);
-        assert_eq!(Control::with_partial_limit(4).reserve_preview(30_000), 4);
+    fn preview_limits_listings_and_statuses_but_not_final_results() {
+        use crate::source::SourceSpec;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for path in ["a", "b", "sub/c", "sub/d"] {
+            std::fs::write(dir.path().join(path), b"same").unwrap();
+        }
+        let spec = SourceSpec::Local { path: dir.path().display().to_string() };
+        let left = spec.open(Default::default()).unwrap();
+        let right = spec.open(Default::default()).unwrap();
+        // Clip the root, stop exactly at the root, then clip inside the folder.
+        for limit in [2, 3, 4] {
+            let control = Control::with_partial_limit(limit);
+            let result = compare(&left, &right, &CompareOptions::default(), &control).unwrap();
+            assert_eq!(result.summary.same, 4);
+            assert_eq!(result.root.children().len(), 3);
+            assert_eq!(result.root.children()[0].children().len(), 2);
+
+            let partial = control.take_partial().unwrap();
+            let mut paths = Vec::new();
+            for listing in partial.listed {
+                assert!(listing.dir.is_empty() || paths.contains(&listing.dir));
+                for entry in listing.entries {
+                    paths.push(join(&listing.dir, &entry.name));
+                }
+            }
+            assert_eq!(paths.len(), limit as usize);
+            assert_eq!(partial.done.len(), paths.len());
+            assert!(partial.done.iter().all(|entry| paths.contains(&entry.path)));
+            assert!(control.take_partial().is_none());
+        }
     }
 
     /// Against Git only the executable bit counts; elsewhere every permission bit
