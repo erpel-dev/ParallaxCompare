@@ -694,6 +694,7 @@
   let cancelled = $state<{ seconds: number; previous: boolean } | null>(null);
   let cancelling = $state(false);
   let compareRun = 0;
+  let progressRun: number | null = null;
 
   function cancelRun() {
     if (!running) return;
@@ -709,6 +710,7 @@
    */
   async function run(invalidate = false) {
     const runId = ++compareRun;
+    progressRun = runId;
     pairGeneration++;
     const keepView = invalidate && result !== null && !provisional;
     const previous = keepView && (!cancelled || cancelled.previous);
@@ -739,8 +741,9 @@
     }
     try {
       shownAfter = null;
-      const r = await api.runCompare(session.id, $state.snapshot(options), invalidate);
+      const r = await api.runCompare(session.id, $state.snapshot(options), invalidate, runId);
       if (runId !== compareRun) return;
+      progressRun = null;
       // Building the rows of a large result takes a moment: say so before it starts.
       if (r.summary.files > 50_000) {
         activity = "Showing the result";
@@ -809,6 +812,8 @@
       }
     } finally {
       if (runId === compareRun) {
+        progressRun = null;
+        provisionalIndex.clear();
         running = false;
         restoringView = false;
         cancelling = false;
@@ -823,15 +828,15 @@
   onMount(() => {
     run();
     const unlisten = [
-      listen<{ session: number; files: number; listed: number; partial?: Partial; activity?: string }>("compare-progress", (e) => {
-        if (e.payload.session !== session.id) return;
+      listen<{ session: number; runId: number; files: number; listed: number; partial?: Partial; activity?: string }>("compare-progress", (e) => {
+        if (cancelling || e.payload.session !== session.id || e.payload.runId !== progressRun) return;
         progress = e.payload.files;
         if (e.payload.listed !== listed) {
           listed = e.payload.listed;
           listedAt = performance.now();
         }
         activity = e.payload.activity ?? null;
-        if (e.payload.partial && provisional && running && result) {
+        if (e.payload.partial && provisional && result) {
           mergePartial(result.root, provisionalIndex, e.payload.partial);
           version++;
         }

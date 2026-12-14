@@ -627,6 +627,7 @@ pub async fn close_session(state: State<'_, AppState>, id: u64) -> CmdResult<()>
 #[serde(rename_all = "camelCase")]
 struct CompareProgress {
     session: u64,
+    run_id: u32,
     files: u64,
     /// Files found so far in the folders listed.
     listed: u64,
@@ -638,6 +639,12 @@ struct CompareProgress {
     activity: Option<String>,
 }
 
+const PREVIEW_LIMIT: u64 = 4096;
+
+fn preview_ready(entries: u64, elapsed: Duration) -> bool {
+    entries < 512 || elapsed >= Duration::from_millis(360)
+}
+
 #[tauri::command]
 pub async fn run_compare(
     app: AppHandle,
@@ -645,6 +652,7 @@ pub async fn run_compare(
     id: u64,
     options: CompareOptions,
     invalidate: bool,
+    run_id: u32,
 ) -> CmdResult<ViewResult> {
     let session = state.session(id)?;
     if *session.exclude_patterns.lock() != options.excludes
@@ -655,7 +663,9 @@ pub async fn run_compare(
         // On Linux, which folders are watched depends on the excludes.
         start_watching(app.clone(), id, &session);
     }
-    let control = Arc::new(Control::with_partial());
+    // Refresh keeps the previous tree on screen until its replacement arrives.
+    let control = if invalidate { Control::default() } else { Control::with_partial_limit(PREVIEW_LIMIT) };
+    let control = Arc::new(control);
     // Until this compare is done there is no result to answer from: what the
     // view asks for meanwhile is compared on the spot.
     *session.tree.lock() = None;
@@ -664,36 +674,45 @@ pub async fn run_compare(
         slot.cancel.store(true, Ordering::Relaxed);
         *slot = control.clone();
     }
-    let done = Arc::new(AtomicBool::new(false));
+    // Disconnect as soon as the engine stops, before preparing the final
+    // response. A sleeping reporter wakes immediately instead of sending a last batch.
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
     {
-        let (done, control) = (done.clone(), control.clone());
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        let control = control.clone();
         std::thread::spawn(move || {
-            while !done.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(120));
+            let start = std::time::Instant::now();
+            let interval = Duration::from_millis(120);
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
                 let files = control.files_done.load(Ordering::Relaxed);
                 let listed = control.files_listed.load(Ordering::Relaxed);
-                let partial = control.take_partial();
+                // Keep counters live. A fast comparison can finish without ever
+                // serializing or rendering a large provisional tree.
+                let ready = preview_ready(control.preview_entries(), start.elapsed());
+                let partial = if ready { control.take_partial() } else { None };
                 let activity = parallax_core::activity::current();
-                let _ = app.emit("compare-progress", CompareProgress { session: id, files, listed, partial, activity });
+                let progress = CompareProgress { session: id, run_id, files, listed, partial, activity };
+                if control.cancel.load(Ordering::Relaxed) || stopped.try_recv() != Err(TryRecvError::Empty) {
+                    break;
+                }
+                let _ = app.emit("compare-progress", progress);
             }
         });
     }
-    let result = blocking(move || {
+    blocking(move || {
         // A refresh: archives and folder snapshots may be out of date.
         if invalidate {
             session.left.vfs.changed(&session.left.path(""));
             session.right.vfs.changed(&session.right.path(""));
         }
         let result = compare::compare(&session.left, &session.right, &options, &control).map_err(err)?;
-        // The progress line says what the wait is for once the compare is done.
+        drop(stop);
         let _preparing = parallax_core::activity::begin("Preparing the result");
         let view = ViewResult { root: tree::view(&result.root, false), summary: result.summary };
         *session.tree.lock() = Some(result.root);
         Ok(view)
     })
-    .await;
-    done.store(true, Ordering::Relaxed);
-    result
+    .await
 }
 
 /// A compare result as the web view gets it: identical folders come without
@@ -1822,6 +1841,13 @@ mod startup_tests {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn small_previews_are_immediate_and_large_ones_wait_three_ticks() {
+        assert!(preview_ready(32, Duration::from_millis(120)));
+        assert!(!preview_ready(512, Duration::from_millis(240)));
+        assert!(preview_ready(PREVIEW_LIMIT, Duration::from_millis(360)));
+    }
 
     #[test]
     fn row_runs_cover_original_rows_and_keep_kind_boundaries() {
