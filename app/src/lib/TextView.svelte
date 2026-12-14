@@ -21,6 +21,7 @@
     type SideName,
     type View,
   } from "./api";
+  import { segments } from "./segments";
   import ImagePanel from "./ImagePanel.svelte";
   import FilterBar, { type CountFilter } from "./FilterBar.svelte";
   import { RowProjection, type Fold, type RowFilter } from "./rowFilter";
@@ -1876,44 +1877,6 @@
     section = -1;
   }
 
-  interface Segment {
-    text: string;
-    color: string | null;
-    mark: boolean;
-    /** Part of a search match; `now` for the current one. */
-    hit: boolean;
-    now: boolean;
-  }
-
-  /** Splits a line at every syntax-colour, change-mark and match boundary. */
-  function segments(line: LineView, hits: Hit[] = []): Segment[] {
-    // Matches count from the start of the line; a long line is shown from `o` on.
-    const o = line.o ?? 0;
-    const found = hits
-      .map((h) => ({ hit: h, start: Math.max(0, h.start - o), end: Math.min(line.t.length, h.end - o) }))
-      .filter((h) => h.start < h.end);
-    const cuts = new Set<number>([0, line.t.length]);
-    for (const [a, b] of line.s) cuts.add(a).add(b);
-    for (const [a, b] of line.m) cuts.add(a).add(b);
-    for (const h of found) cuts.add(h.start).add(h.end);
-    const points = [...cuts].filter((p) => p <= line.t.length).sort((a, b) => a - b);
-    const out: Segment[] = [];
-    let si = 0;
-    for (let i = 0; i + 1 < points.length; i++) {
-      const [a, b] = [points[i], points[i + 1]];
-      while (si < line.s.length && line.s[si][1] <= a) si++;
-      const span = si < line.s.length && line.s[si][0] <= a ? line.s[si] : null;
-      out.push({
-        text: line.t.slice(a, b),
-        color: span ? "#" + span[2].toString(16).padStart(6, "0") : null,
-        mark: line.m.some(([ma, mb]) => ma <= a && b <= mb),
-        hit: found.some((h) => h.start <= a && b <= h.end),
-        now: !!currentHit && found.some((h) => h.hit === currentHit && h.start <= a && b <= h.end),
-      });
-    }
-    return out;
-  }
-
   const eolLabel = (s: FileDiffInfo["left"]) => {
     if (!s.exists) return "missing";
     if (info?.view === "image") return formatSize(s.size);
@@ -2267,7 +2230,7 @@
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <div class="ln" class:can={canWrite && lineCommentable(pr!.data!, path, s === 0 ? "left" : "right", line.n + 1)} data-side={SIDE_NAMES[s]} onclick={() => (activeSide = s)}>{#if lineMarks[s].get(line.n)}{@const m = lineMarks[s].get(line.n)!}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span class="cmk {m.kind}" title={m.title} onclick={(e) => { if (m.thread !== null) { e.stopPropagation(); selected = index; threadsShown = true; } }}>{m.kind === "c" ? "💬" : m.kind === "f" ? "●" : "▲"}</span>{/if}{line.n + 1}</div>
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-                  <div class="code" data-side={SIDE_NAMES[s]} class:editable={editable[s]} class:sel={anchor !== null && s === activeSide && lineRange && index >= lineRange[0] && index < lineRange[1]} onclick={(e) => clickCode(e, s, index)}><span class="text" style:transform="translateX({-hscroll}px)">{#if line.o}<span class="cut lead" title="The start of the line is left out, so its first change shows">{line.o.toLocaleString()} characters …</span>{/if}{#each segments(line, hitsAt.get(index * 2 + s)) as seg, si (si)}<span class:mk={seg.mark} class:hit={seg.hit} class:now={seg.now} style:color={seg.now ? null : seg.color}>{seg.text}</span>{/each}</span>{#if line.nn}<span class="cut" title="The other file ends with a line break">no line break at end</span>{/if}{#if line.x}<span class="cut" title="The line is cut for display">… {line.x.toLocaleString()} more characters</span>{/if}</div>
+                  <div class="code" data-side={SIDE_NAMES[s]} class:editable={editable[s]} class:sel={anchor !== null && s === activeSide && lineRange && index >= lineRange[0] && index < lineRange[1]} onclick={(e) => clickCode(e, s, index)}><span class="text" style:transform="translateX({-hscroll}px)">{#if line.o}<span class="cut lead" title="The start of the line is left out, so its first change shows">{line.o.toLocaleString()} characters …</span>{/if}{#each segments(line, hitsAt.get(index * 2 + s), currentHit) as seg, si (si)}<span class:mk={seg.mark} class:hit={seg.hit} class:now={seg.now} style:color={seg.now ? null : seg.color}>{seg.text}</span>{/each}</span>{#if line.nn}<span class="cut" title="The other file ends with a line break">no line break at end</span>{/if}{#if line.x}<span class="cut" title="The line is cut for display">… {line.x.toLocaleString()} more characters</span>{/if}</div>
                 {:else if row}
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <div class="ln fill" data-side={SIDE_NAMES[s]} onclick={() => (activeSide = s)}></div>

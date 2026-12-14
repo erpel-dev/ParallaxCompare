@@ -1,6 +1,6 @@
 <script lang="ts">
   import { summarizeErrors, exportErrors } from "./errorSummary";
-  import { selectionTargets } from "./selection";
+  import { indexRows, selectionTargets, visibleSelection } from "./selection";
   import { splitPatterns, joinPatterns } from "./patterns";
   import { onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
@@ -205,11 +205,16 @@
   function indent(depth: number): number {
     return depth <= DEEP ? depth * 16 : DEEP * 16 + (depth - DEEP) * 4;
   }
-  const rowByPath = $derived(new Map(rows.map((r) => [r.path, r])));
+  const indexByPath = $derived(indexRows(rows));
+  const indexOfPath = (path: string) => indexByPath.get(path) ?? -1;
+  function rowByPath(path: string): FlatRow | undefined {
+    const index = indexByPath.get(path);
+    return index === undefined ? undefined : rows[index];
+  }
   /** The selected rows still shown: a deleted, copied-away or filtered-out row no longer counts. */
   const selectedPaths = $derived.by(() => {
     void version;
-    return selection.size ? rows.filter((r) => selection.has(r.path)).map((r) => r.path) : [];
+    return selection.size ? visibleSelection(rows, indexByPath, selection) : [];
   });
 
   // Matched files are compared once they are shown.
@@ -368,7 +373,7 @@
 
   /** The path of a row's entry on one side: a matched row has its own on the right. */
   function sidePath(path: string, left: boolean): string {
-    return left ? path : (rowByPath.get(path)?.rightPath ?? path);
+    return left ? path : (rowByPath(path)?.rightPath ?? path);
   }
 
   /** Forgets comparisons of matched files at or below `paths`. */
@@ -547,12 +552,12 @@
   const vTop = $derived(scrollTop * scale);
   const first = $derived(Math.max(0, Math.floor(vTop / ROW) - 10));
   const last = $derived(Math.min(rows.length, first + Math.ceil(viewHeight / ROW) + 20));
-  const selectedIndex = $derived(selected === null ? -1 : rows.findIndex((r) => r.path === selected));
+  const selectedIndex = $derived(selected === null ? -1 : indexOfPath(selected));
   const selectedRow = $derived(selectedIndex >= 0 ? rows[selectedIndex] : null);
   /** With two rows selected: the entries "Compare these" compares. */
   const pair = $derived.by(() => {
     if (selectedPaths.length !== 2) return null;
-    const picked = selectedPaths.map((p) => rowByPath.get(p)!);
+    const picked = selectedPaths.map((p) => rowByPath(p)!);
     return picked.every(Boolean) ? pairRows(picked[0], picked[1]) : null;
   });
 
@@ -578,12 +583,12 @@
       if (loading) await loading;
       await loadOpened();
     }
-    if (!keepFilter && filter !== "all" && !rows.some((r) => r.path === path)) {
+    if (!keepFilter && filter !== "all" && !indexByPath.has(path)) {
       filter = "all";
       version++;
     }
     await tick();
-    const index = rows.findIndex((r) => r.path === path);
+    const index = indexOfPath(path);
     if (index < 0) return;
     selectOnly(path);
     await ensureVisible(index);
@@ -672,7 +677,7 @@
     if (viewport) viewport.scrollTop = state.scrollTop;
     // The selected row, or the nearest folder above it that still exists.
     let path = state.selected;
-    while (path && !rows.some((r) => r.path === path)) path = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : null;
+    while (path && !indexByPath.has(path)) path = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : null;
     if (path) selectOnly(path);
   }
 
@@ -782,7 +787,7 @@
         if (runId !== compareRun) return;
         const untouched = await settlePairs(runId);
         if (untouched && viewport && flat === wasFlat && filter === savedFilter) {
-          const index = topPath === undefined ? -1 : rows.findIndex((row) => row.path === topPath);
+          const index = topPath === undefined ? -1 : indexOfPath(topPath);
           viewport.scrollTop = index < 0 ? top : (index * ROW + visibleTop % ROW) / scale;
           scrollTop = viewport.scrollTop;
         }
@@ -912,8 +917,8 @@
   }
 
   function selectRange(from: string, to: string) {
-    const a = rows.findIndex((r) => r.path === from);
-    const b = rows.findIndex((r) => r.path === to);
+    const a = indexOfPath(from);
+    const b = indexOfPath(to);
     if (a < 0 || b < 0) return selectOnly(to);
     selection = new Set(rows.slice(Math.min(a, b), Math.max(a, b) + 1).map((r) => r.path));
     selected = to;
@@ -1014,7 +1019,7 @@
         if (row?.container && row.expanded) toggle(row.path);
         else if (row && row.depth > 0) {
           const parent = row.path.slice(0, row.path.lastIndexOf("/"));
-          index = rows.findIndex((r) => r.path === parent);
+          index = indexOfPath(parent);
         }
         break;
       case "Escape":
@@ -1068,7 +1073,7 @@
     void version;
     const sides: [string[], string[]] = [[], []];
     for (const path of targets) {
-      const node = rowByPath.get(path)?.node;
+      const node = rowByPath(path)?.node;
       if (node?.left) sides[0].push(path);
       if (node?.right) sides[1].push(path);
     }
@@ -1112,7 +1117,7 @@
     // What exists on the side copied from.
     const all = present(toRight);
     // Files matched across folders are copied over their match.
-    const pairs = all.map((p) => rowByPath.get(p)).filter((r): r is FlatRow & { rightPath: string } => !!r?.rightPath && !!r.node.left && !!r.node.right);
+    const pairs = all.map((p) => rowByPath(p)).filter((r): r is FlatRow & { rightPath: string } => !!r?.rightPath && !!r.node.left && !!r.node.right);
     const paired = new Set(pairs.map((r) => r.path));
     const paths = all.filter((p) => !paired.has(p));
     if (pairs.length) {
@@ -1139,7 +1144,7 @@
     const replaced: string[] = [];
     const newer: string[] = [];
     for (const p of paths) {
-      for (const f of copyFilesBelow(rowByPath.get(p)!.node, p, toRight)) {
+      for (const f of copyFilesBelow(rowByPath(p)!.node, p, toRight)) {
         const [src, dst] = toRight ? [f.node.left, f.node.right] : [f.node.right, f.node.left];
         if (src?.kind === "archive") archives.push(f.path);
         if (!src || !dst || (f.node.status === "same" && src.kind !== "archive")) continue;
@@ -1222,7 +1227,7 @@
     }
     deferred.clear();
     // Only the outermost of nested targets.
-    const outer = targets.filter((p) => !targets.some((q) => p.startsWith(q + "/")));
+    const outer = selectionTargets(targets);
     forgetPairs(outer);
     try {
       const nodes = await api.refreshPaths(session.id, outer, $state.snapshot(options), changed);

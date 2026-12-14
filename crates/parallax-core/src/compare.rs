@@ -795,9 +795,10 @@ impl<'a> Engine<'a> {
             collect(self.right, false)?;
         }
         let mut pairs: Vec<_> = pairs.into_iter().collect();
+        // Stable sorting preserves the BTreeMap's original spelling order for ties.
         pairs.sort_by_cached_key(|(name, (l, r))| {
             let container = l.as_ref().or(r.as_ref()).is_some_and(|e| e.kind.is_container());
-            (!container, name.to_lowercase(), name.clone())
+            (!container, name.to_lowercase())
         });
         let files =
             pairs.iter().filter(|(_, (l, r))| l.as_ref().or(r.as_ref()).is_some_and(|e| e.kind != EntryKind::Dir));
