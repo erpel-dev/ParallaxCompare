@@ -526,7 +526,6 @@ impl Control {
     pub fn preview_entries(&self) -> u64 {
         self.partial_entries.load(Ordering::Relaxed).min(self.partial_limit)
     }
-    }
 
     /// Takes the partial results collected since the last call.
     pub fn take_partial(&self) -> Option<Partial> {
