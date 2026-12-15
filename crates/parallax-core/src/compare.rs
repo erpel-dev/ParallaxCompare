@@ -457,14 +457,15 @@ pub struct Control {
     /// [`PARTIAL_DEPTH`] levels, for showing the result while it is computed.
     /// The caller takes them out as it shows them.
     pub partial: Option<parking_lot::Mutex<Partial>>,
-    /// Entries reported through [`Control::partial`] so far, against [`PARTIAL_ENTRIES`].
+    /// Entries reserved against `partial_limit`, including those clipped by the limit.
     partial_entries: AtomicU64,
+    partial_limit: u64,
 }
 
 /// How deep [`Control::partial`] reports: the levels a user sees first.
 pub const PARTIAL_DEPTH: usize = 4;
 
-/// How many entries [`Control::partial`] reports below the top level: enough to
+/// How many entries [`Control::partial`] reports by default, including the root listing: enough to
 /// show a tree growing, without sending a large tree a second time.
 pub const PARTIAL_ENTRIES: u64 = 20_000;
 
@@ -507,7 +508,23 @@ pub struct Finished {
 impl Control {
     /// A control that also collects [`Partial`] results.
     pub fn with_partial() -> Self {
-        Control { partial: Some(parking_lot::Mutex::new(Partial::default())), ..Default::default() }
+        Self::with_partial_limit(PARTIAL_ENTRIES)
+    }
+
+    /// Limit the preview only. Comparison and final results always include every entry.
+    pub fn with_partial_limit(limit: u64) -> Self {
+        let partial = Some(parking_lot::Mutex::new(Partial::default()));
+        Control { partial, partial_limit: limit, ..Default::default() }
+    }
+
+    fn reserve_preview(&self, len: usize) -> usize {
+        let used = self.partial_entries.fetch_add(len as u64, Ordering::Relaxed);
+        self.partial_limit.saturating_sub(used).min(len as u64) as usize
+    }
+
+    /// Includes directories, which are absent from the file counters.
+    pub fn preview_entries(&self) -> u64 {
+        self.partial_entries.load(Ordering::Relaxed).min(self.partial_limit)
     }
 
     /// Takes the partial results collected since the last call.
@@ -795,38 +812,42 @@ impl<'a> Engine<'a> {
             collect(self.right, false)?;
         }
         let mut pairs: Vec<_> = pairs.into_iter().collect();
+        // Stable sorting preserves the BTreeMap's original spelling order for ties.
         pairs.sort_by_cached_key(|(name, (l, r))| {
             let container = l.as_ref().or(r.as_ref()).is_some_and(|e| e.kind.is_container());
-            (!container, name.to_lowercase(), name.clone())
+            (!container, name.to_lowercase())
         });
         let files =
             pairs.iter().filter(|(_, (l, r))| l.as_ref().or(r.as_ref()).is_some_and(|e| e.kind != EntryKind::Dir));
         self.control.files_listed.fetch_add(files.count() as u64, Ordering::Relaxed);
-        // The top level always; below it while the budget lasts.
-        let report = self.control.partial.is_some()
-            && depth(rel) < PARTIAL_DEPTH
-            && (depth(rel) == 0
-                || self.control.partial_entries.fetch_add(pairs.len() as u64, Ordering::Relaxed) + pairs.len() as u64
-                    <= PARTIAL_ENTRIES);
+        // Reserve before descending. If a folder is clipped, no budget remains
+        // for its descendants, so the preview never refers to a missing parent.
+        let mut preview = 0;
         if let Some(partial) = &self.control.partial
-            && report
+            && depth(rel) < PARTIAL_DEPTH
+            && self.control.preview_entries() < self.control.partial_limit
         {
+            preview = self.control.reserve_preview(pairs.len());
             let entries = pairs
                 .iter()
+                .take(preview)
                 .map(|(name, (l, r))| ListedEntry {
                     name: name.clone(),
                     left: l.as_ref().map(Side::from),
                     right: r.as_ref().map(Side::from),
                 })
                 .collect();
-            partial.lock().listed.push(Listing { dir: rel.to_string(), entries });
+            if preview > 0 || pairs.is_empty() {
+                partial.lock().listed.push(Listing { dir: rel.to_string(), entries });
+            }
         }
         let filtered = !self.includes.is_empty();
         Ok(pairs
             .into_par_iter()
-            .filter_map(|(name, (l, r))| {
+            .enumerate()
+            .filter_map(|(index, (name, (l, r)))| {
                 let child = join(rel, &name);
-                let node = self.node(&child, name, l, r, false, report);
+                let node = self.node(&child, name, l, r, false, index < preview);
                 // With include patterns, folders without matching files are left out.
                 let empty = node.children().is_empty() && !node.unexpanded() && node.status != Status::Error;
                 let container = node.is_container();
@@ -1405,6 +1426,60 @@ pub fn flatten(node: &Node) -> Vec<(String, Status)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_lists_empty_folders_while_budget_remains() {
+        use crate::source::SourceSpec;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        std::fs::write(dir.path().join("file"), b"same").unwrap();
+        let spec = SourceSpec::Local { path: dir.path().display().to_string() };
+        let left = spec.open(Default::default()).unwrap();
+        let right = spec.open(Default::default()).unwrap();
+        for limit in [2, 3] {
+            let control = Control::with_partial_limit(limit);
+            compare(&left, &right, &CompareOptions::default(), &control).unwrap();
+            let partial = control.take_partial().unwrap();
+            assert_eq!(control.preview_entries(), 2);
+            assert_eq!(partial.listed.iter().any(|l| l.dir == "empty" && l.entries.is_empty()), limit > 2);
+        }
+    }
+
+    #[test]
+    fn preview_limits_listings_and_statuses_but_not_final_results() {
+        use crate::source::SourceSpec;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for path in ["a", "b", "sub/c", "sub/d"] {
+            std::fs::write(dir.path().join(path), b"same").unwrap();
+        }
+        let spec = SourceSpec::Local { path: dir.path().display().to_string() };
+        let left = spec.open(Default::default()).unwrap();
+        let right = spec.open(Default::default()).unwrap();
+        // Clip the root, stop exactly at the root, then clip inside the folder.
+        for limit in [2, 3, 4] {
+            let control = Control::with_partial_limit(limit);
+            let result = compare(&left, &right, &CompareOptions::default(), &control).unwrap();
+            assert_eq!(result.summary.same, 4);
+            assert_eq!(result.root.children().len(), 3);
+            assert_eq!(result.root.children()[0].children().len(), 2);
+
+            let partial = control.take_partial().unwrap();
+            let mut paths = Vec::new();
+            for listing in partial.listed {
+                assert!(listing.dir.is_empty() || paths.contains(&listing.dir));
+                for entry in listing.entries {
+                    paths.push(join(&listing.dir, &entry.name));
+                }
+            }
+            assert_eq!(paths.len(), limit as usize);
+            assert_eq!(partial.done.len(), paths.len());
+            assert!(partial.done.iter().all(|entry| paths.contains(&entry.path)));
+            assert!(control.take_partial().is_none());
+        }
+    }
 
     /// Against Git only the executable bit counts; elsewhere every permission bit
     /// and times more than 2 seconds apart.

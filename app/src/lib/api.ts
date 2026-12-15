@@ -749,8 +749,8 @@ export const api = {
     invoke<SessionInfo>("open_session", { left, right, options, mergeBase }),
   closeSession: (id: number) => invoke<void>("close_session", { id }),
   /** `invalidate`: a refresh, which reads cached archives and folder snapshots again. */
-  runCompare: (id: number, options: CompareOptions, invalidate = false) =>
-    invoke<CompareResult>("run_compare", { id, options, invalidate }),
+  runCompare: (id: number, options: CompareOptions, invalidate = false, runId = 0) =>
+    invoke<CompareResult>("run_compare", { id, options, invalidate, runId }),
   cancelCompare: (id: number) => invoke<void>("cancel_compare", { id }),
   /** The entries of a folder that came without them; `deep`: with everything below it. */
   expand: (id: number, path: string, options: CompareOptions, deep = false) =>
