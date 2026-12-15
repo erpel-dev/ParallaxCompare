@@ -1871,10 +1871,13 @@ mod filter_tests {
     fn only_cancellation_flushes_a_preview_before_the_first_tick() {
         for cancelled in [false, true] {
             let control = Control::with_partial_limit(PREVIEW_LIMIT);
-            control.partial.as_ref().unwrap().lock().listed.push(compare::Listing {
-                dir: String::new(),
-                entries: Vec::new(),
-            });
+            control
+                .partial
+                .as_ref()
+                .unwrap()
+                .lock()
+                .listed
+                .push(compare::Listing { dir: String::new(), entries: Vec::new() });
             control.cancel.store(cancelled, Ordering::Relaxed);
             let (stop, stopped) = std::sync::mpsc::channel();
             drop(stop);
