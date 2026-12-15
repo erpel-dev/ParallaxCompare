@@ -829,7 +829,7 @@
     run();
     const unlisten = [
       listen<{ session: number; runId: number; files: number; listed: number; partial?: Partial; activity?: string }>("compare-progress", (e) => {
-        if (cancelling || e.payload.session !== session.id || e.payload.runId !== progressRun) return;
+        if (e.payload.session !== session.id || e.payload.runId !== progressRun) return;
         progress = e.payload.files;
         if (e.payload.listed !== listed) {
           listed = e.payload.listed;

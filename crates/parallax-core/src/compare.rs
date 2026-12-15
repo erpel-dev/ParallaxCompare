@@ -457,7 +457,7 @@ pub struct Control {
     /// [`PARTIAL_DEPTH`] levels, for showing the result while it is computed.
     /// The caller takes them out as it shows them.
     pub partial: Option<parking_lot::Mutex<Partial>>,
-    /// Entries reported through [`Control::partial`] so far, against [`PARTIAL_ENTRIES`].
+    /// Entries reserved against `partial_limit`, including those clipped by the limit.
     partial_entries: AtomicU64,
     partial_limit: u64,
 }
@@ -837,7 +837,7 @@ impl<'a> Engine<'a> {
                     right: r.as_ref().map(Side::from),
                 })
                 .collect();
-            if preview > 0 {
+            if preview > 0 || pairs.is_empty() {
                 partial.lock().listed.push(Listing { dir: rel.to_string(), entries });
             }
         }
@@ -1426,6 +1426,25 @@ pub fn flatten(node: &Node) -> Vec<(String, Status)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_lists_empty_folders_while_budget_remains() {
+        use crate::source::SourceSpec;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        std::fs::write(dir.path().join("file"), b"same").unwrap();
+        let spec = SourceSpec::Local { path: dir.path().display().to_string() };
+        let left = spec.open(Default::default()).unwrap();
+        let right = spec.open(Default::default()).unwrap();
+        for limit in [2, 3] {
+            let control = Control::with_partial_limit(limit);
+            compare(&left, &right, &CompareOptions::default(), &control).unwrap();
+            let partial = control.take_partial().unwrap();
+            assert_eq!(control.preview_entries(), 2);
+            assert_eq!(partial.listed.iter().any(|l| l.dir == "empty" && l.entries.is_empty()), limit > 2);
+        }
+    }
 
     #[test]
     fn preview_limits_listings_and_statuses_but_not_final_results() {

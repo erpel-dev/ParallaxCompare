@@ -645,6 +645,34 @@ fn preview_ready(entries: u64, elapsed: Duration) -> bool {
     entries < 512 || elapsed >= Duration::from_millis(360)
 }
 
+fn report_progress(
+    control: &Control,
+    stopped: std::sync::mpsc::Receiver<()>,
+    mut emit: impl FnMut(Option<compare::Partial>),
+) {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+
+    let start = std::time::Instant::now();
+    while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis(120)) {
+        // Keep counters live without rendering large previews for fast comparisons.
+        let ready = preview_ready(control.preview_entries(), start.elapsed());
+        let partial = if ready { control.take_partial() } else { None };
+        if stopped.try_recv() != Err(TryRecvError::Empty) {
+            if control.cancel.load(Ordering::Relaxed) && partial.is_some() {
+                emit(partial);
+            }
+            break;
+        }
+        emit(partial);
+    }
+    // Cancellation keeps the preview, including listings held back during startup.
+    if control.cancel.load(Ordering::Relaxed)
+        && let Some(partial) = control.take_partial()
+    {
+        emit(Some(partial));
+    }
+}
+
 #[tauri::command]
 pub async fn run_compare(
     app: AppHandle,
@@ -674,39 +702,36 @@ pub async fn run_compare(
         slot.cancel.store(true, Ordering::Relaxed);
         *slot = control.clone();
     }
-    // Disconnect as soon as the engine stops, before preparing the final
-    // response. A sleeping reporter wakes immediately instead of sending a last batch.
-    let (stop, stopped) = std::sync::mpsc::channel::<()>();
-    {
-        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let reporter = {
         let control = control.clone();
         std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            let interval = Duration::from_millis(120);
-            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
-                let files = control.files_done.load(Ordering::Relaxed);
-                let listed = control.files_listed.load(Ordering::Relaxed);
-                // Keep counters live. A fast comparison can finish without ever
-                // serializing or rendering a large provisional tree.
-                let ready = preview_ready(control.preview_entries(), start.elapsed());
-                let partial = if ready { control.take_partial() } else { None };
-                let activity = parallax_core::activity::current();
-                let progress = CompareProgress { session: id, run_id, files, listed, partial, activity };
-                if control.cancel.load(Ordering::Relaxed) || stopped.try_recv() != Err(TryRecvError::Empty) {
-                    break;
-                }
+            report_progress(&control, stopped, |partial| {
+                let progress = CompareProgress {
+                    session: id,
+                    run_id,
+                    files: control.files_done.load(Ordering::Relaxed),
+                    listed: control.files_listed.load(Ordering::Relaxed),
+                    partial,
+                    activity: parallax_core::activity::current(),
+                };
                 let _ = app.emit("compare-progress", progress);
-            }
-        });
-    }
+            });
+        })
+    };
     blocking(move || {
         // A refresh: archives and folder snapshots may be out of date.
         if invalidate {
             session.left.vfs.changed(&session.left.path(""));
             session.right.vfs.changed(&session.right.path(""));
         }
-        let result = compare::compare(&session.left, &session.right, &options, &control).map_err(err)?;
+        let result = compare::compare(&session.left, &session.right, &options, &control);
         drop(stop);
+        if matches!(&result, Err(parallax_core::Error::Cancelled)) {
+            // Queue the last preview before the UI freezes the cancelled tree.
+            let _ = reporter.join();
+        }
+        let result = result.map_err(err)?;
         let _preparing = parallax_core::activity::begin("Preparing the result");
         let view = ViewResult { root: tree::view(&result.root, false), summary: result.summary };
         *session.tree.lock() = Some(result.root);
@@ -1841,6 +1866,27 @@ mod startup_tests {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn only_cancellation_flushes_a_preview_before_the_first_tick() {
+        for cancelled in [false, true] {
+            let control = Control::with_partial_limit(PREVIEW_LIMIT);
+            control.partial.as_ref().unwrap().lock().listed.push(compare::Listing {
+                dir: String::new(),
+                entries: Vec::new(),
+            });
+            control.cancel.store(cancelled, Ordering::Relaxed);
+            let (stop, stopped) = std::sync::mpsc::channel();
+            drop(stop);
+            let mut batches = Vec::new();
+            report_progress(&control, stopped, |partial| batches.push(partial.unwrap()));
+            assert_eq!(batches.len(), usize::from(cancelled));
+            if cancelled {
+                assert_eq!(batches[0].listed.len(), 1);
+                assert!(control.take_partial().is_none());
+            }
+        }
+    }
 
     #[test]
     fn small_previews_are_immediate_and_large_ones_wait_three_ticks() {
