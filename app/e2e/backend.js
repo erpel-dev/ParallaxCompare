@@ -129,10 +129,27 @@
     }
   }
 
+  let choice = "unresolved";
+  const merge = () => ({
+    id: 8, title: "client.ts", output: "out.ts", labels: ["Local", "Base", "Remote"],
+    syntax: null, inputRows: 1, resultRows: 2, blockRows: [[0, 0]],
+    stats: { automatic: 0, conflicts: 1, unresolved: +(choice === "unresolved") },
+    conflicts: [{ block: 0, choice, inputRow: 0, resultRow: 0, suggestion: false, partial: false }],
+    dirty: choice !== "unresolved", clean: choice !== "unresolved", canUndo: choice !== "unresolved",
+    canRedo: false, gitResult: false, startup: false, repo: null, structured: null, suggestions: [], encoding: "UTF-8",
+  });
+
   const calls = [];
   const commands = {
     app_info: () => ({ version: "0.0.0", revision: "test", os: "linux", arch: "x86_64", tempDir: "/tmp" }),
-    startup_request: () => ({ kind: "compare", left: { type: "local", path: "/work/left" }, right: { type: "local", path: "/work/right" }, mergeBase: false }),
+    open_merge: merge,
+    merge_input_rows: () => [{ k: "conflict", i: 0, l: line(0, "local text"), b: line(0, "base text"), r: line(0, "remote text") }],
+    merge_result_rows: () => [null, line(0, choice + " text")].map((l) => ({ l, c: choice, i: 0, k: "conflict" })),
+    merge_resolve: (args) => {
+      choice = args.choice;
+      return merge();
+    },
+    startup_request: () => scenario.has("merge-motion") ? { kind: "merge" } : ({ kind: "compare", left: { type: "local", path: "/work/left" }, right: { type: "local", path: "/work/right" }, mergeBase: false }),
     pull_request_tools: () => ({ host: "github.com", git: { state: "ok", detail: "git" }, gh: { state: "ok", detail: "gh" }, account: null }),
     resolve_pull_request: () => ({ ...pullRequest, left: { type: "gitRev", repo: "/work/left", rev: "base" }, right: { type: "gitRev", repo: "/work/right", rev: "head" } }),
     pull_request_conversation: () => ({ ...pullRequest, state: "OPEN", head: "head", pinnedHead: "head", reviews: [], comments: [], threads: [], annotations: [], checks, truncated: false, id: "pr42", viewer: "reviewer", canComment: true, own: false, review: null, files: {} }),
@@ -177,7 +194,10 @@
       return result;
     },
     refresh_paths: ({ paths }) => paths.map((p) => (find(p) ? entry(find(p)) : null)),
-    copy_rows: ({ to }) => editResult(false, copiedTo = to),
+    copy_rows: ({ to }) => {
+      copiedTo = to;
+      return editResult(false, to);
+    },
     undo: () => editResult(true, copiedTo),
     redo: () => editResult(false, copiedTo),
     copy_entries: ({ paths }) => {

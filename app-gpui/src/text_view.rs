@@ -82,7 +82,8 @@ impl Target {
             Self::Jump if ctx.current => Some(Highlight::Jump),
             Self::Copy(c, row) if c.side == side => {
                 if c.after == 0 {
-                    return (ctx.index == row).then_some(Highlight::Boundary);
+                    let end = number.is_some_and(|n| (n as usize) < c.first);
+                    return (ctx.index == row).then_some(if end { Highlight::End } else { Highlight::Boundary });
                 }
                 let line = number? as usize;
                 (c.first..c.first + c.after).contains(&line).then_some(if c.undo {
@@ -258,6 +259,7 @@ impl TextView {
             Some(i) => (i + n - 1) % n,
         };
         let row = diff.sections()[next].start as usize;
+        self.message = None;
         self.cue = Some(Cue::new(Target::Jump, cx));
         self.current = Some(next);
         self.scroll.scroll_to_item(row, ScrollStrategy::Center);
@@ -1410,7 +1412,7 @@ pub(crate) fn styled_line(
 impl Render for TextView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let duration = if matches!(self.cue.as_ref().map(|c| c.target), Some(Target::Jump)) { 310. } else { 465. };
-        Cue::advance(&mut self.cue, window, duration);
+        Cue::advance(&mut self.cue, window, cx, duration);
         let viewport = window.viewport_size();
         let mono = style::mono(cx);
         let body = match &self.state {
@@ -1652,6 +1654,10 @@ mod ui_tests {
             assert!(matches!(view.cue.as_ref().unwrap().target, Target::Copy(c, 1) if c.undo));
         });
         cx.simulate_keystrokes("ctrl-y");
+        view.read_with(cx, |v, _| assert!(matches!(v.cue.as_ref().unwrap().target, Target::Copy(c, 1) if !c.undo)));
+        cx.executor().advance_clock(std::time::Duration::from_millis(1000));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.cue.is_none(), "the marker expires without another command"));
 
         // Edit the first line on the left: select it, F2, type, Enter.
         view.update(cx, |view, cx| view.select_row(Side::Left, 0, false, cx));

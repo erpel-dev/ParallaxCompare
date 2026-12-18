@@ -175,6 +175,10 @@ kbd {
 [data-cue="verified"] { --duration: 400ms; }
 [data-cue="choice"] { --duration: 200ms; }
 [data-cue="undo"] { --cue: var(--similar); }
+[data-cue="end"] {
+  --cue: var(--similar);
+  box-shadow: inset 0 -2px var(--cue);
+}
 [data-cue="boundary"] {
   --cue: var(--similar);
   box-shadow: inset 0 2px var(--cue);

@@ -661,7 +661,7 @@ fn line_cell(line: Option<&LineView>, bg: Hsla, mark: Hsla, mono: &Font) -> gpui
 
 impl Render for MergeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        Cue::advance(&mut self.cue, window, 465.);
+        Cue::advance(&mut self.cue, window, cx, 465.);
         let mono = style::mono(cx);
         let header = self.header(cx);
         let body = match &self.state {

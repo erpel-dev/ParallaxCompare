@@ -113,7 +113,10 @@
     if (cue.kind === "jump") return index >= cue.start && index < cue.end ? "jump" : undefined;
     const c = cue.change;
     if (c.side !== side) return;
-    if (!c.after) return index === cue.row ? "boundary" : undefined;
+    if (!c.after) {
+      if (index !== cue.row) return;
+      return c.first && c.first === info?.[side].lines ? "end" : "boundary";
+    }
     if (line !== undefined && line >= c.first && line < c.first + c.after) return c.undo ? "undo" : "received";
   }
 
@@ -391,6 +394,7 @@
 
   async function setRowFilter(id: RowFilter) {
     if (!info || loading || awaiting) return;
+    feedback.show(null);
     const diff = info.id;
     if (editing && draft !== original) commit(draft, null);
     await queue;
@@ -1877,6 +1881,7 @@
   }
 
   function onWheel(e: WheelEvent) {
+    if (cue) feedback.show(null);
     if (viewport && scaledWheel(viewport, scale, e, ROW)) {
       e.preventDefault();
       return;
@@ -2155,7 +2160,8 @@
   {:else if info?.equalView && info.sections.length}
     <div class="banner info">“{info.equalView.label}” shows <b>no differences</b>: the files differ only in bytes that view does not show. <button class="bannerlink" onclick={() => switchView(info!.equalView!.id)}>Show {info.equalView.label}</button></div>
   {:else if info?.identical && info.view !== "image"}
-    <div class="banner ok">The files are identical.</div>
+    <!-- Keep the last copied section in place. The status shows the in-memory match. -->
+    {#if !dirty[0] && !dirty[1]}<div class="banner ok">The files are identical.</div>{/if}
   {:else if info && info.view !== "image" && !info.sections.length && !loading}
     <div class="banner ok">
       No differences in this view{info.view !== "text" ? " — the files differ only in bytes this view does not show" : ""}{info.stats.minor ? ` (${info.stats.minor} ${info.stats.minor === 1 ? "line differs" : "lines differ"} only in ignored whitespace or case)` : ""}.
@@ -2219,7 +2225,7 @@
             {:else}
               <div class="ln fill"></div>
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-              <div class="code fill" class:editable={editable[s]} onclick={() => openEditor(s, 0)}>{#if editable[s]}<span class="empty-doc">The file is empty. Click to type.</span>{/if}</div>
+              <div class="code fill" data-cue={highlight(0, SIDE_NAMES[s], undefined)} class:editable={editable[s]} onclick={() => openEditor(s, 0)}>{#if editable[s]}<span class="empty-doc">The file is empty. Click to type.</span>{/if}</div>
             {/if}
           {/each}
         </div>
@@ -2307,7 +2313,11 @@
       <span>{info.views.find((v) => v.id === info?.view)?.label}</span>
     {:else if info}
       <span>Showing <b>{(displayTotal - projection.folds).toLocaleString()}</b> of <b>{total.toLocaleString()}</b> rows{#if rowFilter !== "all" && rowFilter !== "equal" && context}{" "}· {context} of context{/if}</span>
-      <span><b>{projectedSections.length.toLocaleString()}</b> of {info.sections.length.toLocaleString()} difference sections</span>
+      {#if info.identical && (dirty[0] || dirty[1])}
+        <span>Contents match · Unsaved edits</span>
+      {:else}
+        <span><b>{projectedSections.length.toLocaleString()}</b> of {info.sections.length.toLocaleString()} difference sections</span>
+      {/if}
       {#if selected !== null}<span>Row {selected + 1} of {total}</span>{/if}
       <span>{info.view === "text" ? (info.syntax ?? "Plain text") : info.views.find((v) => v.id === info?.view)?.label}</span>
       {#if busy}<span>{busy}</span>{/if}

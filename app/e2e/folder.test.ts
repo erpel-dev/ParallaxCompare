@@ -459,10 +459,15 @@ test('jump, copy and undo mark the right rows without moving the source', async 
   await page.keyboard.press('F8');
   await page.locator('.overview [data-cue="jump"]').waitFor({ timeout: 2000 });
   assert.equal(await page.locator('.code[data-cue="jump"]').count(), 2);
+  const source = page.locator('.code[data-side="left"]').filter({ hasText: 'different' });
+  const originY = await source.evaluate(el => el.getBoundingClientRect().top);
   await page.keyboard.press('Alt+ArrowRight');
   const received = page.locator('.code[data-side="right"][data-cue="received"]');
   await received.waitFor({ timeout: 2000 });
   assert.equal(await received.innerText(), 'different');
+  assert.equal(await source.evaluate(el => el.getBoundingClientRect().top), originY);
+  assert.notEqual(await received.evaluate(el => getComputedStyle(el).animationName), 'none');
+  assert.equal(await page.getByText('Contents match · Unsaved edits').count(), 1);
   assert.equal(await page.locator('[data-transfer="right"]').count(), 1);
   assert.equal(await page.locator('.code[data-side="left"][data-cue]').count(), 0);
   await page.keyboard.press('Control+z');
@@ -474,6 +479,12 @@ test('jump, copy and undo mark the right rows without moving the source', async 
   await received.waitFor({ timeout: 2000 });
   assert.equal(await received.evaluate(el => getComputedStyle(el).animationName), 'none');
   await received.waitFor({ state: 'detached', timeout: 2500 });
+  await page.keyboard.press('Control+z');
+  await page.getByRole('button', { name: 'Copy this difference to the left' }).click();
+  const left = page.locator('.code[data-side="left"][data-cue="received"]');
+  await left.waitFor({ timeout: 2000 });
+  assert.equal(await left.innerText(), 'needle');
+  assert.equal(await page.locator('[data-transfer="left"]').count(), 1);
 });
 
 test('folder feedback requires a successful copy and matching refreshed node', async () => {
@@ -488,4 +499,18 @@ test('folder feedback requires a successful copy and matching refreshed node', a
       assert.equal(await verified.count(), 0);
     } else await verified.waitFor({ timeout: 2000 });
   }
+});
+
+test('a merge choice highlights only its input and result, including undo choice', async () => {
+  await page.goto(origin + '/?merge-motion');
+  await page.getByRole('button', { name: /Take remote/ }).first().click();
+  const input = page.locator('.cell[data-cue="choice"]');
+  const output = page.locator('.rrow[data-cue="received"]:not(.header)');
+  await output.waitFor({ timeout: 2000 });
+  assert.equal(await input.count(), 1);
+  assert.match(await input.innerText(), /remote text/);
+  assert.match(await output.innerText(), /remote text/);
+  await page.getByRole('button', { name: 'Undo choice' }).click();
+  await page.locator('.rrow.header[data-cue="undo"]').waitFor({ timeout: 2000 });
+  assert.equal(await input.count(), 0);
 });

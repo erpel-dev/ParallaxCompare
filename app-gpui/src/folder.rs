@@ -1296,7 +1296,7 @@ impl Render for Tooltip {
 
 impl Render for FolderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        Cue::advance(&mut self.verified, window, 400.);
+        Cue::advance(&mut self.verified, window, cx, 400.);
         let comparing = matches!(self.progress, Progress::Comparing { .. });
         let side_header = |label: &'static str| {
             div()

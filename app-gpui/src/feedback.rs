@@ -21,22 +21,24 @@ pub struct Cue<T> {
     pub target: T,
     start: Instant,
     ms: f32,
+    // Dropping a superseded cue also cancels its pending redraw.
+    _expiry: gpui::Task<()>,
 }
 
 impl<T> Cue<T> {
     pub fn new<V: 'static>(target: T, cx: &mut Context<V>) -> Self {
         // Remove the static marker once, without requesting frames while idle.
-        cx.spawn(async move |view, cx| {
+        let start = cx.background_executor().now();
+        let expiry = cx.spawn(async move |view, cx| {
             cx.background_executor().timer(Duration::from_millis(950)).await;
             let _ = view.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-        Self { target, start: Instant::now(), ms: 0. }
+        });
+        Self { target, start, ms: 0., _expiry: expiry }
     }
 
-    pub fn advance(slot: &mut Option<Self>, window: &mut Window, duration: f32) {
+    pub fn advance(slot: &mut Option<Self>, window: &mut Window, cx: &gpui::App, duration: f32) {
         let Some(cue) = slot else { return };
-        cue.ms = cue.start.elapsed().as_secs_f32() * 1000.;
+        cue.ms = cx.background_executor().now().duration_since(cue.start).as_secs_f32() * 1000.;
         if cue.ms >= 950. {
             *slot = None;
         } else if cue.ms < duration && !reduced() {
@@ -50,7 +52,7 @@ impl<T> Cue<T> {
             Jump => (style::accent(), 0., 310.),
             Choice => (style::accent(), 0., 200.),
             Received => (style::added().1, 85., 380.),
-            Undo | Boundary => (style::changed().1, 0., 340.),
+            Undo | Boundary | End => (style::changed().1, 0., 340.),
             Verified => (style::added().1, 0., 400.),
         };
         let strength = if reduced() { 0. } else { fade(self.ms - delay, duration) };
@@ -59,8 +61,9 @@ impl<T> Cue<T> {
         div().absolute().inset_0().bg(fill).child(
             div()
                 .bg(color)
-                .when(matches!(kind, Boundary), |d| d.w_full().h(px(2.)))
-                .when(!matches!(kind, Boundary), |d| d.h_full().w(px(3.))),
+                .when(matches!(kind, End), |d| d.absolute().bottom(px(0.)))
+                .when(matches!(kind, Boundary | End), |d| d.w_full().h(px(2.)))
+                .when(!matches!(kind, Boundary | End), |d| d.h_full().w(px(3.))),
         )
     }
 
@@ -90,6 +93,7 @@ pub enum Highlight {
     Received,
     Undo,
     Boundary,
+    End,
     Verified,
 }
 
