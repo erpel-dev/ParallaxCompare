@@ -110,8 +110,11 @@ button in the tab bar switches by hand. Syntax colours switch with it.
 mark the affected lines again. F7 and F8 highlight the landing point and
 overview mark together. A merge choice marks the input and its result, and
 a folder copy highlights matches after the comparison refreshes. Use
-**Reduce motion** in the tab bar for static markers. The Tauri front end
-follows the system reduced-motion preference.
+**Reduce motion** in the tab bar for static markers. GPUI checks the
+Windows, macOS or GNOME animation preference at startup when available.
+Toggling the setting saves an override in the user configuration directory
+at `ParallaxCompare/gpui-reduce-motion`. Remove that file to follow the
+system again. The Tauri front end follows the system reduced-motion preference.
 
 ## The same core logic
 

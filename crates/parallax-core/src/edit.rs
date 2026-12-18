@@ -270,6 +270,17 @@ impl EditSession {
                 at..at
             }
         };
+        // At a splice boundary, a lone CR and an empty LF line would
+        // coalesce into one CRLF. Keep both line breaks, including when
+        // deleting the entire block between them.
+        let left_cr = dst.text[..range.start].ends_with('\r');
+        let right_lf = dst.text[range.end..].starts_with('\n');
+        if left_cr && text.starts_with('\n') {
+            text.insert(0, '\r');
+        }
+        if right_lf && (text.ends_with('\r') || (text.is_empty() && left_cr)) {
+            text.push('\n');
+        }
         Some(self.splice(to, range, text, Some(copy)))
     }
 
@@ -396,6 +407,16 @@ impl EditSession {
             .map_or(self.doc(side).len(), |l| l as usize)
     }
 
+    /// Anchor an EOF removal to the last real line, before any trailing
+    /// filler rows. An empty destination starts at the top of the grid.
+    pub fn copy_row(&self, copy: CopyChange) -> u32 {
+        let len = self.doc(copy.side).len();
+        if len == 0 {
+            return 0;
+        }
+        self.row_of_line(copy.side, copy.first.min(len - 1))
+    }
+
     /// The row showing `line` of `side`; past the end, the last row.
     pub fn row_of_line(&self, side: Side, line: usize) -> u32 {
         let rows = &self.diff.rows;
@@ -464,6 +485,33 @@ mod tests {
                 assert_eq!(s.redo().unwrap().copy, Some(copied));
             }
         }
+    }
+
+    #[test]
+    fn undo_append_anchors_before_trailing_fillers() {
+        for prefix in ["", "a\nb\n"] {
+            let mut s = session(prefix, &format!("{prefix}x\ny\nz\n"));
+            let first = s.doc(Side::Left).len();
+            s.copy_rows(first as u32..first as u32 + 3, Side::Left).unwrap();
+            let removed = s.undo().unwrap().copy.unwrap();
+            assert_eq!(removed.after, 0);
+            assert_eq!(s.copy_row(removed), first.saturating_sub(1) as u32);
+        }
+    }
+
+    #[test]
+    fn copying_a_blank_line_after_lone_cr_keeps_both_breaks() {
+        let original = "c\n\nc\nc\nb\r";
+        let mut s = session("\nd\nb\n\n", original);
+        let before = s.doc(Side::Right).len();
+        let change = s.copy_rows(5..6, Side::Right).unwrap().copy.unwrap();
+        assert_eq!((change.first, change.before, change.after), (before, 0, 1));
+        assert_eq!(s.doc(Side::Right).len(), before + 1);
+        assert_eq!(s.doc(Side::Right).line(before), "");
+        s.undo().unwrap();
+        assert_eq!(text(&s, Side::Right), original);
+        s.redo().unwrap();
+        assert_eq!(s.doc(Side::Right).len(), before + 1);
     }
 
     #[test]

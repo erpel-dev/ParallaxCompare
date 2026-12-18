@@ -500,6 +500,11 @@ export interface EditProblem {
   row: number | null;
 }
 
+export interface Operation {
+  session: number;
+  sequence: number;
+}
+
 export interface OpResult {
   nodes: (Node | null)[];
   error: string | null;
@@ -756,10 +761,10 @@ export const api = {
   /** The entries of a folder that came without them; `deep`: with everything below it. */
   expand: (id: number, path: string, options: CompareOptions, deep = false) =>
     invoke<Node>("expand", { id, path, options, deep }),
-  copyEntries: (id: number, paths: string[], toRight: boolean, options: CompareOptions) =>
-    invoke<OpResult>("copy_entries", { id, paths, toRight, options }),
-  deleteEntries: (id: number, paths: string[], left: boolean, permanent: boolean, options: CompareOptions) =>
-    invoke<OpResult>("delete_entries", { id, paths, left, permanent, options }),
+  copyEntries: (operation: Operation, paths: string[], toRight: boolean, options: CompareOptions) =>
+    invoke<OpResult>("copy_entries", { operation, paths, toRight, options }),
+  deleteEntries: (operation: Operation, paths: string[], left: boolean, permanent: boolean, options: CompareOptions) =>
+    invoke<OpResult>("delete_entries", { operation, paths, left, permanent, options }),
   cancelOp: (id: number) => invoke<void>("cancel_op", { id }),
   /** `changed`: the changes themselves, which may lie inside folders whose entries are not loaded. */
   refreshPaths: (id: number, paths: string[], options: CompareOptions, changed: string[] = []) =>
@@ -783,8 +788,8 @@ export const api = {
     invoke<EditInfo>("replace_rows", { id, side, start, end, text, replace }),
   comparePairs: (id: number, pairs: [string, string][], options: CompareOptions) =>
     invoke<{ status: Node["status"]; message: string | null }[]>("compare_pairs", { id, pairs, options }),
-  copyFileAs: (id: number, from: string, to: string, toRight: boolean, options: CompareOptions) =>
-    invoke<OpResult>("copy_file_as", { id, from, to, toRight, options }),
+  copyFileAs: (operation: Operation, from: string, to: string, toRight: boolean, options: CompareOptions) =>
+    invoke<OpResult>("copy_file_as", { operation, from, to, toRight, options }),
   setLineEndings: (id: number, side: SideName, ending: "LF" | "CRLF" | "CR") =>
     invoke<EditInfo>("set_line_endings", { id, side, ending }),
   undo: (id: number) => invoke<EditInfo>("undo", { id }),

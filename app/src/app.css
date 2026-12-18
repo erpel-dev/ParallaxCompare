@@ -166,7 +166,8 @@ kbd {
 [data-cue] {
   --cue: var(--accent);
   --duration: 310ms;
-  box-shadow: inset 3px 0 var(--cue);
+  --cue-shadow: inset 3px 0 var(--cue);
+  box-shadow: var(--cue-shadow);
 }
 [data-cue="received"], [data-cue="verified"] {
   --cue: #28ad89;
@@ -177,14 +178,17 @@ kbd {
 [data-cue="undo"] { --cue: var(--similar); }
 [data-cue="end"] {
   --cue: var(--similar);
-  box-shadow: inset 0 -2px var(--cue);
+  --cue-shadow: inset 0 -2px var(--cue);
 }
 [data-cue="boundary"] {
   --cue: var(--similar);
-  box-shadow: inset 0 2px var(--cue);
+  --cue-shadow: inset 0 2px var(--cue);
 }
 @media (prefers-reduced-motion: no-preference) {
-  [data-cue] { animation: cue-highlight var(--duration) ease-out; }
+  [data-cue] {
+    --flash: var(--cue-shadow), inset 0 0 0 100vmax color-mix(in srgb, var(--cue) 32%, transparent);
+    animation: var(--cue-animation) var(--duration) ease-out;
+  }
   [data-cue="received"] { animation-delay: 85ms; }
   [data-transfer]::after {
     content: "";
@@ -206,5 +210,8 @@ kbd {
   to { transform: scaleX(var(--dir, 1)) translateX(28px); opacity: 0; }
 }
 @keyframes cue-highlight {
-  0%, 20% { box-shadow: inset 3px 0 var(--cue), inset 0 0 0 100vmax color-mix(in srgb, var(--cue) 32%, transparent); }
+  0%, 20% { box-shadow: var(--flash); }
+}
+@keyframes cue-replay {
+  0%, 20% { box-shadow: var(--flash); }
 }

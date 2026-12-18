@@ -6,7 +6,7 @@
   import { onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { ask } from "./confirm.svelte";
-  import { api, defaultCompareOptions, sourceText, type CompareResult, type Node, type OpResult, type PathsChanged, type PrAnnotation, type SessionInfo, type Side, type SourceSpec, type Version, type Versions } from "./api";
+  import { api, defaultCompareOptions, sourceText, type CompareResult, type Node, type Operation, type OpResult, type PathsChanged, type PrAnnotation, type SessionInfo, type Side, type SourceSpec, type Version, type Versions } from "./api";
   import type { Command } from "./commands";
   import Dropdown from "./Dropdown.svelte";
   import FilterBar, { type CountFilter } from "./FilterBar.svelte";
@@ -137,6 +137,7 @@
   let busy = $state("");
   /** A running copy or delete: what it is, and its progress. */
   const feedback = new Feedback<{ paths: Set<string>; side: number }>();
+  let sequence = 0;
   let op = $state<{ label: string; done: number; total: number; checking?: boolean } | null>(null);
   /** Paths changed on disk while a compare or an operation was running. */
   let deferred = new Set<string>();
@@ -843,11 +844,11 @@
           version++;
         }
       }),
-      listen<number>("op-checking", (e) => {
-        if (op && e.payload === session.id) op.checking = true;
+      listen<Operation>("op-checking", (e) => {
+        if (op && e.payload.session === session.id && e.payload.sequence === sequence) op.checking = true;
       }),
-      listen<{ session: number; done: number; total: number }>("op-progress", (e) => {
-        if (e.payload.session === session.id && op) op = { ...op, done: e.payload.done, total: e.payload.total };
+      listen<Operation & { done: number; total: number }>("op-progress", (e) => {
+        if (op && e.payload.session === session.id && e.payload.sequence === sequence) op = { ...op, done: e.payload.done, total: e.payload.total };
       }),
       listen<PathsChanged>("paths-changed", (e) => {
         if (e.payload.session !== session.id) return;
@@ -1100,12 +1101,12 @@
   }
 
   /** Runs a copy or delete, showing its progress, then the refreshed rows. */
-  async function runOp(label: string, paths: string[], call: () => Promise<OpResult>, toRight?: boolean): Promise<OpResult | null> {
+  async function runOp(label: string, paths: string[], call: (operation: Operation) => Promise<OpResult>, toRight?: boolean): Promise<OpResult | null> {
     feedback.show(null);
     op = { label, done: 0, total: 0 };
     error = "";
     try {
-      const r = await call();
+      const r = await call({ session: session.id, sequence: ++sequence });
       applyResult(paths, r);
       if (toRight !== undefined && !r.error) {
         const matches = paths.filter((_, i) => r.nodes[i]?.status === "same");
@@ -1150,7 +1151,7 @@
       }
       for (const r of pairs) {
         const [from, to] = toRight ? [r.path, r.rightPath] : [r.rightPath, r.path];
-        await runOp(`Copying ${from}`, [to], () => api.copyFileAs(session.id, from, to, toRight, $state.snapshot(options)), toRight);
+        await runOp(`Copying ${from}`, [to], (operation) => api.copyFileAs(operation, from, to, toRight, $state.snapshot(options)), toRight);
       }
     }
     if (!paths.length) return;
@@ -1177,7 +1178,7 @@
       if (!ok) return;
     }
     const what = paths.length === 1 ? paths[0] : `${paths.length} items`;
-    await runOp(`Copying ${what}`, paths, () => api.copyEntries(session.id, paths, toRight, $state.snapshot(options)), toRight);
+    await runOp(`Copying ${what}`, paths, (operation) => api.copyEntries(operation, paths, toRight, $state.snapshot(options)), toRight);
   }
 
   /** Whether `path` lies inside an archive on that side, where deleting is for good. */
@@ -1204,8 +1205,8 @@
       : `Move ${what} from the ${side} side to the ${trashName}?`;
     const ok = await ask(message, { title: "Delete", kind: "warning", okLabel: inArchive.length ? "Delete" : `Move to ${trashName}`, cancelLabel: "Cancel" });
     if (!ok) return;
-    const r = await runOp(`Deleting ${what}`, paths, () =>
-      api.deleteEntries(session.id, paths, left, false, $state.snapshot(options)),
+    const r = await runOp(`Deleting ${what}`, paths, (operation) =>
+      api.deleteEntries(operation, paths, left, false, $state.snapshot(options)),
     );
     if (!r?.notTrashed.length) return;
     const again = await ask(
@@ -1214,8 +1215,8 @@
     );
     if (again) {
       const rest = r.notTrashed;
-      await runOp(`Deleting ${rest.length} items`, rest, () =>
-        api.deleteEntries(session.id, rest, left, true, $state.snapshot(options)),
+      await runOp(`Deleting ${rest.length} items`, rest, (operation) =>
+        api.deleteEntries(operation, rest, left, true, $state.snapshot(options)),
       );
     }
   }
@@ -1510,7 +1511,7 @@
   <button class:on={flat} onclick={() => setFlat(!flat)} title="All files in one list, without folders; files of the same name are matched across folders">Flat</button>
 {/snippet}
 
-<div class="view" class:compact class:narrow bind:clientWidth={width}>
+<div class="view" style:--cue-animation={feedback.animation} class:compact class:narrow bind:clientWidth={width}>
   <div class="toolbar">
     {#if nav}<Nav {nav} /><span class="sep"></span>{/if}
     <button onclick={() => run(true)} disabled={running || restoringView} title="Compare again (F5)">⟳{#if !compact}{" "}Refresh{/if}</button>

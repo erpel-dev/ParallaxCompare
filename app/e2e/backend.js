@@ -130,12 +130,20 @@
   }
 
   let choice = "unresolved";
+  const distant = scenario.has("distant");
+  const gap = Array.from({ length: distant ? 249 : 0 }, (_, i) => line(i + 1, "unchanged"));
+  const conflict = (n) => ({ k: "conflict", i: n ? 2 : 0, l: line(n, "local text"), b: line(n, "base text"), r: line(n, "remote text") });
+  const result = (i, c) => [null, line(i ? 250 : 0, c + " text")].map((l) => ({ l, c, i, k: "conflict" }));
   const merge = () => ({
     id: 8, title: "client.ts", output: "out.ts", labels: ["Local", "Base", "Remote"],
-    syntax: null, inputRows: 1, resultRows: 2, blockRows: [[0, 0]],
-    stats: { automatic: 0, conflicts: 1, unresolved: +(choice === "unresolved") },
-    conflicts: [{ block: 0, choice, inputRow: 0, resultRow: 0, suggestion: false, partial: false }],
-    dirty: choice !== "unresolved", clean: choice !== "unresolved", canUndo: choice !== "unresolved",
+    syntax: null, inputRows: distant ? 251 : 1, resultRows: distant ? 253 : 2,
+    blockRows: distant ? [[0, 0], [1, 2], [250, 251]] : [[0, 0]],
+    stats: { automatic: 0, conflicts: 1 + Number(distant), unresolved: Number(distant) + Number(choice === "unresolved") },
+    conflicts: [
+      { block: 0, choice, inputRow: 0, resultRow: 0, suggestion: false, partial: false },
+      ...(distant ? [{ block: 2, choice: "unresolved", inputRow: 250, resultRow: 251, suggestion: false, partial: false }] : []),
+    ],
+    dirty: choice !== "unresolved", clean: !distant && choice !== "unresolved", canUndo: choice !== "unresolved",
     canRedo: false, gitResult: false, startup: false, repo: null, structured: null, suggestions: [], encoding: "UTF-8",
   });
 
@@ -143,8 +151,12 @@
   const commands = {
     app_info: () => ({ version: "0.0.0", revision: "test", os: "linux", arch: "x86_64", tempDir: "/tmp" }),
     open_merge: merge,
-    merge_input_rows: () => [{ k: "conflict", i: 0, l: line(0, "local text"), b: line(0, "base text"), r: line(0, "remote text") }],
-    merge_result_rows: () => [null, line(0, choice + " text")].map((l) => ({ l, c: choice, i: 0, k: "conflict" })),
+    merge_input_rows: ({ start, count }) => [
+      conflict(0), ...gap.map((l) => ({ l, b: l, r: l, i: 1, k: "unchanged" })), ...(distant ? [conflict(250)] : []),
+    ].slice(start, start + count),
+    merge_result_rows: ({ start, count }) => [
+      ...result(0, choice), ...gap.map((l) => ({ l, c: "auto", i: 1, k: "unchanged" })), ...(distant ? result(2, "unresolved") : []),
+    ].slice(start, start + count),
     merge_resolve: (args) => {
       choice = args.choice;
       return merge();
@@ -201,6 +213,9 @@
     undo: () => editResult(true, copiedTo),
     redo: () => editResult(false, copiedTo),
     copy_entries: ({ paths }) => {
+      if (scenario.has("hold-copy")) return new Promise((resolve) => {
+        window.__backend.finishCopy = () => resolve({ nodes: paths.map((p) => entry(find(p))), error: null, notTrashed: [] });
+      });
       const error = scenario.has("copy-error") ? "Permission denied" : null;
       const nodes = paths.map((p) => {
         const node = find(p);
@@ -265,6 +280,9 @@
   window.__backend = {
     calls,
     count: (name) => calls.filter((c) => c.command === name).length,
+    emit(event, payload) {
+      for (const handler of listeners.get(event) ?? []) window["_" + handler]({ event, payload });
+    },
     holdRefresh() { holdRefresh = true; },
     holdNextExpand(path) { holdExpand = path; },
     finishExpand() { finishExpand(); },

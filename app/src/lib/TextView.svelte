@@ -2175,7 +2175,7 @@
   {#if info?.view === "image" && info.image}
     <ImagePanel image={info.image} />
   {:else}
-  <div class="body">
+  <div class="body" style:--cue-animation={feedback.animation}>
     {#if cue?.kind === "copy"}
       {@const c = cue.change}
       <div class="receipt" role="status">

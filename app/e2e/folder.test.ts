@@ -460,13 +460,19 @@ test('jump, copy and undo mark the right rows without moving the source', async 
   await page.locator('.overview [data-cue="jump"]').waitFor({ timeout: 2000 });
   assert.equal(await page.locator('.code[data-cue="jump"]').count(), 2);
   const source = page.locator('.code[data-side="left"]').filter({ hasText: 'different' });
+  // Finish just the animation, leaving the marker on this reused cell.
+  await page.locator('.code[data-side="right"][data-cue="jump"]').evaluate(el => el.getAnimations()[0].finish());
   const originY = await source.evaluate(el => el.getBoundingClientRect().top);
   await page.keyboard.press('Alt+ArrowRight');
   const received = page.locator('.code[data-side="right"][data-cue="received"]');
   await received.waitFor({ timeout: 2000 });
   assert.equal(await received.innerText(), 'different');
   assert.equal(await source.evaluate(el => el.getBoundingClientRect().top), originY);
-  assert.notEqual(await received.evaluate(el => getComputedStyle(el).animationName), 'none');
+  const freshFlash = () => received.evaluate(el => {
+    const animation = el.getAnimations()[0];
+    return animation?.playState === 'running' && Number(animation.currentTime) < 200;
+  });
+  assert.ok(await freshFlash(), 'copy starts a fresh flash after a finished jump');
   assert.equal(await page.getByText('Contents match · Unsaved edits').count(), 1);
   assert.equal(await page.locator('[data-transfer="right"]').count(), 1);
   assert.equal(await page.locator('.code[data-side="left"][data-cue]').count(), 0);
@@ -474,6 +480,12 @@ test('jump, copy and undo mark the right rows without moving the source', async 
   const restored = page.locator('.code[data-side="right"][data-cue="undo"]');
   await restored.waitFor({ timeout: 2000 });
   assert.equal(await restored.innerText(), 'needle');
+  await restored.evaluate(el => el.getAnimations()[0].finish());
+  await page.keyboard.press('Control+y');
+  await received.waitFor({ timeout: 2000 });
+  assert.ok(await freshFlash(), 'redo restarts the flash on the same row');
+  await page.keyboard.press('Control+z');
+  await restored.waitFor({ timeout: 2000 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.keyboard.press('Control+y');
   await received.waitFor({ timeout: 2000 });
@@ -513,4 +525,64 @@ test('a merge choice highlights only its input and result, including undo choice
   await page.getByRole('button', { name: 'Undo choice' }).click();
   await page.locator('.rrow.header[data-cue="undo"]').waitFor({ timeout: 2000 });
   assert.equal(await input.count(), 0);
+});
+
+test('reduced motion keeps the merge markers visible over the current row and origin tints', async () => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(origin + '/?merge-motion');
+  await page.getByRole('button', { name: /Take remote/ }).first().click();
+  await page.locator('.rrow[data-cue="received"]:not(.header)').waitFor({ timeout: 2000 });
+  const markers = await page.locator('.merge [data-cue]').evaluateAll(els => els.map(el => {
+    const style = getComputedStyle(el);
+    const probe = document.createElement('span');
+    probe.style.color = style.getPropertyValue('--cue');
+    el.append(probe);
+    const expected = getComputedStyle(probe).color;
+    probe.remove();
+    return style.boxShadow.includes(expected + ' 3px 0px') && el.getAnimations().length === 0;
+  }));
+  assert.deepEqual(markers, [true, true, true]);
+});
+
+test('a distant conflict advances after the choice is visible and undo choice cancels the advance', async () => {
+  await page.goto(origin + '/?merge-motion&distant');
+  const take = page.getByRole('button', { name: /Take remote/ }).first();
+  const result = page.locator('.rrow[data-cue="received"]:not(.header)');
+  await take.click();
+  await result.waitFor({ timeout: 1500 });
+  await page.getByRole('button', { name: 'Undo choice' }).click();
+  await page.locator('.rrow.header[data-cue="undo"]').waitFor({ timeout: 1500 });
+  await page.waitForTimeout(600);
+  assert.equal(await page.getByText('Conflict 1 of 2').count(), 1);
+  await take.click();
+  await result.waitFor({ timeout: 1500 });
+  assert.ok(await result.isVisible());
+  assert.equal(await page.locator('.cell[data-cue="choice"]').count(), 1);
+  await page.getByText('Conflict 2 of 2').waitFor({ timeout: 2000 });
+  assert.equal(await result.count(), 0);
+});
+
+test('late progress and checking events cannot affect a subsequent folder copy', async () => {
+  await page.goto(origin + '/?hold-copy');
+  await row('left-only.txt').click();
+  const copy = page.getByRole('button', { name: 'Copy left → right' });
+  await copy.click();
+  await waitForCount('copy_entries', 1);
+  const [first] = await calls('copy_entries');
+  await page.evaluate(() => (window as any).__backend.finishCopy());
+  await copy.click();
+  await waitForCount('copy_entries', 2);
+  const [, second] = await calls('copy_entries');
+  assert.notDeepEqual(first.operation, second.operation);
+  await page.evaluate(([old, current]) => {
+    const backend = (window as any).__backend;
+    backend.emit('op-progress', { ...current, done: 2, total: 10 });
+    backend.emit('op-progress', { ...old, done: 9, total: 10 });
+    backend.emit('op-checking', old);
+  }, [first.operation, second.operation]);
+  await page.getByText(/Copying .*2 \/ 10/).waitFor({ timeout: 1500 });
+  assert.ok(await page.getByRole('button', { name: 'Cancel', exact: true }).isVisible());
+  await page.evaluate(operation => (window as any).__backend.emit('op-checking', operation), second.operation);
+  await page.getByText('Checking updated files…').waitFor({ timeout: 1500 });
+  await page.evaluate(() => (window as any).__backend.finishCopy());
 });

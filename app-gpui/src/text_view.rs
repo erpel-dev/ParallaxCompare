@@ -312,7 +312,7 @@ impl TextView {
             return self.say(if redo { "Redone." } else { "Undone." }, cx);
         };
         let Some(diff) = self.diff() else { return };
-        let row = diff.edit.row_of_line(c.side, c.first);
+        let row = diff.edit.copy_row(c);
         let side = side_name(c.side);
         let n = if c.after == 0 { c.before } else { c.after };
         let lines = if n == 1 { "line" } else { "lines" };
@@ -1712,6 +1712,16 @@ mod ui_tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.focus(&view.read(cx).focus));
         (dir, view, cx)
+    }
+
+    #[gpui::test]
+    fn undo_append_marks_the_last_real_row(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = open(cx, "a\nb\n", "a\nb\nx\ny\nz\n");
+        cx.simulate_keystrokes("f8 alt-left ctrl-z");
+        view.read_with(cx, |v, _| {
+            let Target::Copy(c, row) = v.cue.as_ref().unwrap().target else { panic!("missing undo cue") };
+            assert_eq!((c.side, c.first, c.after, c.undo, row), (Side::Left, 2, 0, true, 1));
+        });
     }
 
     fn edit_line(view: &Entity<TextView>, cx: &mut gpui::VisualTestContext, side: Side, row: u32, text: &str) {
