@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Feedback } from "./feedback.svelte";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { ask } from "./confirm.svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -27,6 +28,14 @@
   let error = $state("");
   let loading = $state(true);
   let destroyed = false;
+  const feedback = new Feedback<{ block: number; choice: Choice }>();
+
+  function chosen(block: number, column: number) {
+    const cue = feedback.value;
+    if (!cue || block !== cue.block) return;
+    const both = cue.choice === "localRemote" || cue.choice === "remoteLocal";
+    if (both ? column !== 1 : cue.choice === ["local", "base", "remote"][column]) return "choice";
+  }
 
   const inputs = new RowPane<InputRowView>((start, count) => (info ? api.mergeInputRows(info.id, start, count) : Promise.resolve([])));
   const results = new RowPane<ResultRowView>((start, count) => (info ? api.mergeResultRows(info.id, start, count) : Promise.resolve([])));
@@ -94,6 +103,7 @@
   });
 
   function apply(next: MergeInfo, first = false) {
+    feedback.show(null);
     info = next;
     if (first) inputs.reset(next.inputRows);
     results.reset(next.resultRows);
@@ -102,6 +112,7 @@
 
   /** Runs a change in order, and shows its result. */
   function change(run: () => Promise<MergeInfo>): Promise<MergeInfo | undefined> {
+    cancelAdvance();
     const next = queue.then(run).then(
       (i) => {
         if (!destroyed) apply(i);
@@ -118,15 +129,36 @@
 
   // ---- conflicts ----
 
+  // Keep the chosen rows in view for the input/result flash. A new
+  // interaction takes priority over an outstanding automatic scroll.
+  let advance: { block: number; timer: ReturnType<typeof setTimeout> } | undefined;
+  let navigation = 0;
+  function cancelAdvance() {
+    navigation++;
+    clearTimeout(advance?.timer);
+    advance = undefined;
+  }
+  onDestroy(cancelAdvance);
+
   function choose(block: number, choice: Choice) {
     if (!info) return;
     const id = info.id;
     current = block;
-    change(() => api.mergeResolve(id, block, choice)).then((i) => {
+    const result = change(() => api.mergeResolve(id, block, choice));
+    const request = navigation;
+    result.then((i) => {
+      if (!i || request !== navigation || !i.conflicts.some((c) => c.block === block && c.choice === choice)) return;
+      feedback.show({ block, choice });
       // On to the next open conflict, as F8 would.
-      if (i && choice !== "auto" && choice !== "unresolved") {
+      if (choice !== "auto" && choice !== "unresolved") {
         const next = i.conflicts.find((c) => c.choice === "unresolved" && c.block > block) ?? i.conflicts.find((c) => c.choice === "unresolved");
-        if (next) goTo(next.block);
+        if (next) {
+          const [top, bottom] = i.blockRows[next.block];
+          const visible = (pane: RowPane<unknown>, row: number) =>
+            row * ROW >= pane.scrollTop * pane.scale && (row + 1) * ROW <= pane.scrollTop * pane.scale + pane.viewHeight;
+          if (visible(inputs, top) && visible(results, bottom)) current = next.block;
+          else advance = { block: next.block, timer: setTimeout(() => goTo(next.block), 500) };
+        }
       }
     });
   }
@@ -242,6 +274,7 @@
   }
 
   function goTo(block: number) {
+    cancelAdvance();
     if (!info) return;
     current = block;
     const at = info.blockRows[block];
@@ -254,7 +287,6 @@
   function scrollPane(el: HTMLDivElement | undefined, pane: RowPane<unknown>, row: number) {
     if (!el) return;
     const target = Math.max(0, row - 3) * ROW;
-    syncing = el;
     el.scrollTop = target / pane.scale;
     pane.scrollTop = el.scrollTop;
     pane.ensure();
@@ -269,8 +301,6 @@
   }
 
   // ---- scrolling the panes together, by block ----
-
-  let syncing: HTMLDivElement | null = null;
 
   /** The block of a row, and the row's offset in it, by the first rows of the blocks. */
   function blockAt(row: number, which: 0 | 1): [number, number] {
@@ -287,20 +317,17 @@
 
   function onScroll(which: 0 | 1) {
     const [el, pane, other, otherPane] = which === 0 ? [topEl, inputs, resultEl, results] : [resultEl, results, topEl, inputs];
-    if (!el) return;
+    // A jump sets both scroll positions. Ignore each pane's resulting
+    // event independently, since they can clamp at different heights.
+    if (!el || pane.scrollTop === el.scrollTop) return;
     pane.scrollTop = el.scrollTop;
     pane.ensure();
-    if (syncing === el) {
-      syncing = null;
-      return;
-    }
     if (!other || !info) return;
     const row = Math.floor((el.scrollTop * pane.scale) / ROW);
     const [block, offset] = blockAt(row, which);
     const start = info.blockRows[block][1 - which];
     const end = info.blockRows[block + 1]?.[1 - which] ?? otherPane.total;
     const target = (start + Math.min(offset, Math.max(0, end - start - 1))) * ROW + (((el.scrollTop * pane.scale) % ROW) as number);
-    syncing = other;
     other.scrollTop = target / otherPane.scale;
     otherPane.scrollTop = other.scrollTop;
     otherPane.ensure();
@@ -598,9 +625,11 @@
       undo(true);
     } else if (e.altKey && current !== null && conflictNo.has(current)) {
       const choice: Choice | null =
-        e.key === "ArrowLeft" ? "local" : e.key === "ArrowRight" ? "remote" : e.key === "ArrowUp" ? "base" : e.key === "ArrowDown" ? (e.shiftKey ? "remoteLocal" : "localRemote") : (e.key === "s" || e.key === "S") && suggestionText.has(current) ? "syntax" : null;
+        e.key === "ArrowLeft" ? "local" : e.key === "ArrowRight" ? "remote" : e.key === "ArrowUp" ? "base" : e.key === "ArrowDown" ? (e.shiftKey ? "remoteLocal" : "localRemote") : (e.key === "s" || e.key === "S") && suggestionText.has(advance?.block ?? current) ? "syntax" : null;
       if (choice) {
         e.preventDefault();
+        // Preserve rapid keyboard choices even during the short visual hold.
+        if (advance) goTo(advance.block);
         choose(current, choice);
       }
     }
@@ -741,7 +770,7 @@
 <svelte:window onkeydown={(e) => e.target === document.body && root?.offsetParent && (holdEditorKey(e) || onKey(e))} />
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-<div class="merge" bind:this={root} tabindex="0" onkeydown={onKey} role="application" aria-label="Merge">
+<div class="merge" style:--cue-animation={feedback.animation} bind:this={root} tabindex="0" onpointerdown={cancelAdvance} onwheel={cancelAdvance} onkeydown={onKey} role="application" aria-label="Merge">
   <div class="toolbar">
     <button onclick={() => step(false)} disabled={!info?.conflicts.length} title="Previous conflict (F7)">‹ Previous conflict</button>
     <button onclick={() => step(true)} disabled={!info?.conflicts.length} title="Next conflict (F8)">Next conflict ›</button>
@@ -872,7 +901,7 @@
             {#if row}
               <div class="irow" class:current={row.i === current}>
                 {#each [["l", row.l, 0], ["b", row.b, 1], ["r", row.r, 2]] as const as [side, line, column] (side)}
-                  <div class="cell {line ? inputTint(row, side) : 'fill'}">
+                  <div data-cue={chosen(row.i, column)} class="cell {line ? inputTint(row, side) : 'fill'}">
                     {#if line}
                       <span class="no">{line.n + 1}</span><span class="code" style:text-indent="{-hx[column]}px">{#if line.o}<button class="cut more" onclick={() => inspect(column, line.n)} title="{line.o.toLocaleString()} characters left out before this; click to see the whole line">…</button>{/if}{#each segments(line) as seg, si (si)}<span class:mark={seg.mark} style:color={seg.color}>{seg.text}</span>{/each}{#if line.x}<button class="cut more" onclick={() => inspect(column, line.n)} title="{line.x.toLocaleString()} more characters; click to see the whole line">…</button>{/if}</span>
                     {/if}
@@ -931,7 +960,7 @@
               <div class="rrow loading"></div>
             {:else if !row.l}
               {@const narrowed = row.c === "syntax" && !!conflictOf.get(row.i)?.partial}
-              <div class="rrow header" class:open={row.c === "unresolved" || narrowed} class:current={row.i === current}>
+              <div data-cue={feedback.value?.block === row.i ? (row.c === "unresolved" ? "undo" : "received") : undefined} class="rrow header" class:open={row.c === "unresolved" || narrowed} class:current={row.i === current}>
                 <span class="title">Conflict {conflictNo.get(row.i)} of {info.stats.conflicts}</span>
                 {#if narrowed}
                   <span class="state" title="Edit the rest by hand, or take a side: that replaces the whole conflict, also what was merged by syntax">narrowed by syntax · a side replaces the whole conflict:</span>
@@ -958,7 +987,7 @@
             {:else}
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div class="rrow {resultTint(row)}" class:current={row.i === current && row.k === "conflict"} onclick={() => openEditor(row)}>
+              <div data-cue={feedback.value?.block === row.i ? (row.c === "unresolved" ? "undo" : "received") : undefined} class="rrow {resultTint(row)}" class:current={row.i === current && row.k === "conflict"} onclick={() => openEditor(row)}>
                 <span class="no">{row.l.n + 1}</span>
                 {#if editing?.line === row.l.n}
                   {@render editor(row.l.n)}
@@ -1295,34 +1324,34 @@
     background: var(--t-conflict);
   }
   .irow.current .cell {
-    box-shadow: inset 0 1px 0 var(--m-conflict), inset 0 -1px 0 var(--m-conflict);
+    box-shadow: var(--cue-shadow, inset 0 1px 0 var(--m-conflict), inset 0 -1px 0 var(--m-conflict));
   }
   .rrow {
     cursor: text;
   }
   .from-l {
     background: var(--t-local);
-    box-shadow: inset 3px 0 0 var(--m-local);
+    box-shadow: var(--cue-shadow, inset 3px 0 0 var(--m-local));
   }
   .from-r {
     background: var(--t-remote);
-    box-shadow: inset 3px 0 0 var(--m-remote);
+    box-shadow: var(--cue-shadow, inset 3px 0 0 var(--m-remote));
   }
   .from-both {
     background: var(--t-both);
-    box-shadow: inset 3px 0 0 var(--m-local), inset 6px 0 0 var(--m-remote);
+    box-shadow: var(--cue-shadow, inset 3px 0 0 var(--m-local), inset 6px 0 0 var(--m-remote));
   }
   .from-b {
     background: var(--t-base);
-    box-shadow: inset 3px 0 0 var(--m-base);
+    box-shadow: var(--cue-shadow, inset 3px 0 0 var(--m-base));
   }
   .from-e {
     background: var(--t-edited);
-    box-shadow: inset 3px 0 0 var(--m-edited);
+    box-shadow: var(--cue-shadow, inset 3px 0 0 var(--m-edited));
   }
   .from-s {
     background: var(--t-syntax);
-    box-shadow: inset 3px 0 0 var(--m-syntax);
+    box-shadow: var(--cue-shadow, inset 3px 0 0 var(--m-syntax));
   }
   .sw.s {
     background: var(--m-syntax);
@@ -1420,7 +1449,7 @@
     border-top-color: var(--m-conflict);
   }
   .rrow.header.current {
-    box-shadow: inset 3px 0 0 var(--m-conflict);
+    box-shadow: var(--cue-shadow, inset 3px 0 0 var(--m-conflict));
   }
   .rrow.header .title {
     font-weight: 700;

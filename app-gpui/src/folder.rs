@@ -25,6 +25,7 @@ use parallax_core::tree;
 use parallax_core::vfs::EntryKind;
 
 use crate::actions::*;
+use crate::feedback::{Cue, Highlight};
 use crate::input::{InputEvent, TextInput};
 use crate::menu::{self, Item, Menu};
 use crate::session::{self, Session};
@@ -162,6 +163,8 @@ struct OptionsPanel {
 }
 
 pub struct FolderView {
+    verified: Option<Cue<(Side, HashSet<String>)>>,
+    operation: u64,
     session: Arc<Session>,
     options: CompareOptions,
     focus: FocusHandle,
@@ -292,6 +295,8 @@ impl FolderView {
             session,
             options: CompareOptions::default(),
             focus: cx.focus_handle(),
+            verified: None,
+            operation: 0,
             progress: Progress::Done,
             root: None,
             summary: Summary::default(),
@@ -318,6 +323,8 @@ impl FolderView {
     /// Compares both roots on a background thread; the view keeps showing the
     /// previous result, if any, until the new one is there.
     pub fn run(&mut self, cx: &mut Context<Self>) {
+        self.operation += 1;
+        self.verified = None;
         if let Progress::Comparing { control, .. } = &self.progress {
             control.cancel.store(true, Ordering::Relaxed);
         }
@@ -430,6 +437,10 @@ impl FolderView {
     /// Compares `paths` again (the outermost folder still in the tree for each)
     /// and puts the fresh nodes in place.
     pub fn refresh_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.refresh(paths, None, cx);
+    }
+
+    fn refresh(&mut self, paths: Vec<String>, copy: Option<(u64, Side)>, cx: &mut Context<Self>) {
         let Some(root) = &self.root else { return };
         let mut targets: Vec<String> = paths.iter().map(|p| tree::refresh_target(root, p)).collect();
         targets.sort();
@@ -452,6 +463,16 @@ impl FolderView {
                     this.summary = session::summarize(root, this.summary.elapsed_ms);
                 }
                 this.rebuild();
+                if let Some((id, side)) = copy
+                    && id == this.operation
+                {
+                    let n = paths.len();
+                    let paths = paths.into_iter().collect::<HashSet<_>>();
+                    // The view checks status again while painting. A completed
+                    // write alone does not mean that comparison found a match.
+                    this.verified = Some(Cue::new((side, paths), cx));
+                    this.say(format!("Copied {} to the {} side. Comparison updated.", entries(n), side_name(side)), cx);
+                }
                 cx.notify();
             });
         })
@@ -697,6 +718,9 @@ impl FolderView {
     }
 
     fn run_copy(&mut self, paths: Vec<String>, to: Side, cx: &mut Context<Self>) {
+        self.verified = None;
+        self.operation += 1;
+        let id = self.operation;
         let (session, options) = (self.session.clone(), self.options.clone());
         let n = paths.len();
         let work = cx.background_executor().spawn({
@@ -707,11 +731,18 @@ impl FolderView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => this.say(format!("Copied {} to the {} side.", entries(n), side_name(to)), cx),
-                    Err(e) => this.say(format!("Copy failed: {e}"), cx),
-                }
-                this.refresh_paths(paths, cx);
+                let copy = match result {
+                    Ok(()) if id == this.operation => {
+                        this.say("Checking updated files…", cx);
+                        Some((id, to))
+                    }
+                    Ok(()) => None,
+                    Err(e) => {
+                        this.say(format!("Copy failed: {e}"), cx);
+                        None
+                    }
+                };
+                this.refresh(paths, copy, cx);
             });
         })
         .detach();
@@ -797,6 +828,8 @@ impl FolderView {
         if !self.session.writable(side) {
             return self.say(format!("The {} side cannot be written.", side_name(side)), cx);
         }
+        self.operation += 1;
+        self.verified = None;
         let session = self.session.clone();
         let work = cx.background_executor().spawn({
             let paths = paths.clone();
@@ -986,8 +1019,14 @@ impl FolderView {
         which: Side,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let cue = self
+            .verified
+            .as_ref()
+            .filter(|cue| row.status == Status::Same && cue.target.0 == which && cue.target.1.contains(&row.path));
         let base = div()
             .id(("side", index * 2 + which as usize))
+            .relative()
+            .children(cue.map(|c| c.overlay(Highlight::Verified)))
             .flex_1()
             .w_0()
             .min_w_0()
@@ -1256,7 +1295,8 @@ impl Render for Tooltip {
 }
 
 impl Render for FolderView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Cue::advance(&mut self.verified, window, cx, 400.);
         let comparing = matches!(self.progress, Progress::Comparing { .. });
         let side_header = |label: &'static str| {
             div()
@@ -1547,7 +1587,12 @@ mod ui_tests {
         cx.simulate_keystrokes("alt-right");
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(dir.path().join("r/only-left.txt")).unwrap(), "l");
-        view.read_with(cx, |view, _| assert_eq!(view.summary.left_only, 0));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.summary.left_only, 0);
+            let (side, paths) = &view.verified.as_ref().unwrap().target;
+            assert_eq!(*side, Side::Right);
+            assert!(paths.contains("only-left.txt"));
+        });
 
         // Replacing a file on the other side asks first.
         cx.simulate_keystrokes("home down down alt-right");

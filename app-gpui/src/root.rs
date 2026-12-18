@@ -396,6 +396,12 @@ impl Render for Root {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.new_tab(window, cx))),
                     )
                     .child(div().flex_1())
+                    .child(style::toggle("motion", "Reduce motion", None, crate::feedback::reduced()).on_click(
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            crate::feedback::toggle();
+                            cx.refresh_windows();
+                        }),
+                    ))
                     .child(
                         div()
                             .id("theme")

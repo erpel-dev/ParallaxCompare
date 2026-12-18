@@ -15,6 +15,7 @@ use parallax_core::merge_session::Choice;
 use parallax_core::rows::LineView;
 
 use crate::actions::*;
+use crate::feedback::{Cue, Highlight};
 use crate::input::{InputEvent, TextInput};
 use crate::merge::{MergeDoc, MergeSource, SaveError};
 use crate::style;
@@ -39,6 +40,7 @@ enum State {
 }
 
 pub struct MergeView {
+    cue: Option<Cue<(u32, Choice)>>,
     focus: FocusHandle,
     state: State,
     inputs: UniformListScrollHandle,
@@ -84,6 +86,7 @@ impl MergeView {
         })
         .detach();
         MergeView {
+            cue: None,
             focus: cx.focus_handle(),
             state: State::Loading,
             inputs: UniformListScrollHandle::new(),
@@ -110,6 +113,7 @@ impl MergeView {
     }
 
     fn doc_mut(&mut self) -> Option<&mut MergeDoc> {
+        self.cue = None;
         match &mut self.state {
             State::Ready(d) => Some(d),
             _ => None,
@@ -123,6 +127,7 @@ impl MergeView {
 
     /// The next (or previous) conflict, unresolved ones first.
     fn jump(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.cue = None;
         let Some(doc) = self.doc() else { return };
         let conflicts = doc.conflicts();
         let n = conflicts.len();
@@ -146,8 +151,11 @@ impl MergeView {
         let Some(conflict) = current.and_then(|i| doc.conflicts().get(i).copied()) else {
             return self.say("Go to a conflict first (F8).", cx);
         };
-        doc.resolve(conflict.block, choice);
+        if !doc.resolve(conflict.block, choice) {
+            return;
+        }
         let left = doc.stats().unresolved;
+        self.cue = Some(Cue::new((conflict.block, choice), cx));
         self.say(
             if left == 0 {
                 "All conflicts resolved. Ctrl+S saves.".to_string()
@@ -353,6 +361,7 @@ impl MergeView {
     fn render_inputs(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let mono = style::mono(cx);
         let current_block = self.current_block();
+        let cue = self.cue.as_ref();
         let State::Ready(doc) = &mut self.state else { return Vec::new() };
         let rows = doc.input_rows(range.start as u32, range.len() as u32);
         rows.into_iter()
@@ -386,7 +395,25 @@ impl MergeView {
                             .min_w_0()
                             .h_full()
                             .when(c > 0, |d| d.border_l_1().border_color(style::line()))
+                            .relative()
                             .child(line_cell(line.as_ref(), bg, mark, &mono))
+                            .children(
+                                cue.filter(|cue| {
+                                    let (id, choice) = cue.target;
+                                    id == block
+                                        && matches!(
+                                            (choice, column),
+                                            (Choice::Local, Column::Local)
+                                                | (Choice::Base, Column::Base)
+                                                | (Choice::Remote, Column::Remote)
+                                                | (
+                                                    Choice::LocalRemote | Choice::RemoteLocal,
+                                                    Column::Local | Column::Remote
+                                                )
+                                        )
+                                })
+                                .map(|cue| cue.overlay(Highlight::Choice)),
+                            )
                     }))
                     .into_any_element()
             })
@@ -401,6 +428,7 @@ impl MergeView {
     fn render_results(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let mono = style::mono(cx);
         let current_block = self.current_block();
+        let cue = self.cue.as_ref();
         let selected = self.selected;
         let editing = self.editing.as_ref().map(|(l, i)| (*l, i.clone()));
         let State::Ready(doc) = &mut self.state else { return Vec::new() };
@@ -412,8 +440,12 @@ impl MergeView {
                 let index = range.start + i;
                 let block = row.block;
                 let current = current_block == Some(block);
+                let overlay = cue.filter(|c| c.target == (block, row.choice)).map(|c| {
+                    c.overlay(if row.choice == Choice::Unresolved { Highlight::Undo } else { Highlight::Received })
+                });
                 let base = div()
                     .id(("out", index))
+                    .relative()
                     .font(mono.clone())
                     .text_size(px(style::code_size()))
                     .h(px(style::text_row()))
@@ -466,6 +498,7 @@ impl MergeView {
                         .child(chip(3, "Both", Choice::LocalRemote))
                         .child(chip(4, "Both, remote first", Choice::RemoteLocal))
                         .when(suggestion, |d| d.child(chip(5, "Syntax", Choice::Syntax)))
+                        .children(overlay)
                         .into_any_element();
                 };
                 let n = line.number;
@@ -488,7 +521,7 @@ impl MergeView {
                         .child(number_cell(n))
                         .child(div().flex().flex_1().min_w_0().pr_1().child(input.clone()))
                         .into_any_element(),
-                    _ => row_el.child(line_cell(Some(&line), bg, bg, &mono)).into_any_element(),
+                    _ => row_el.child(line_cell(Some(&line), bg, bg, &mono)).children(overlay).into_any_element(),
                 }
             })
             .collect()
@@ -627,7 +660,8 @@ fn line_cell(line: Option<&LineView>, bg: Hsla, mark: Hsla, mono: &Font) -> gpui
 }
 
 impl Render for MergeView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Cue::advance(&mut self.cue, window, cx, 465.);
         let mono = style::mono(cx);
         let header = self.header(cx);
         let body = match &self.state {
@@ -796,7 +830,11 @@ mod ui_tests {
         cx.update(|window, cx| window.focus(&view.read(cx).focus));
         // Alt+← takes the local version; F8 goes to the next unresolved conflict.
         cx.simulate_keystrokes("alt-left f8 alt-right");
-        view.read_with(cx, |view, _| assert_eq!(view.doc().unwrap().stats().unresolved, 0));
+        view.read_with(cx, |view, _| {
+            let doc = view.doc().unwrap();
+            assert_eq!(doc.stats().unresolved, 0);
+            assert_eq!(view.cue.as_ref().unwrap().target, (doc.conflicts()[1].block, Choice::Remote));
+        });
         // Ctrl+Z, then Alt+↓ takes both.
         cx.simulate_keystrokes("ctrl-z alt-down");
         cx.simulate_keystrokes("ctrl-s");

@@ -161,3 +161,57 @@ kbd {
   border-radius: 3px;
   padding: 0 4px;
 }
+
+/* Paint only. No changes to the geometry of virtual rows or their hit targets. */
+[data-cue] {
+  --cue: var(--accent);
+  --duration: 310ms;
+  --cue-shadow: inset 3px 0 var(--cue);
+  box-shadow: var(--cue-shadow);
+}
+[data-cue="received"], [data-cue="verified"] {
+  --cue: #28ad89;
+  --duration: 380ms;
+}
+[data-cue="verified"] { --duration: 400ms; }
+[data-cue="choice"] { --duration: 200ms; }
+[data-cue="undo"] { --cue: var(--similar); }
+[data-cue="end"] {
+  --cue: var(--similar);
+  --cue-shadow: inset 0 -2px var(--cue);
+}
+[data-cue="boundary"] {
+  --cue: var(--similar);
+  --cue-shadow: inset 0 2px var(--cue);
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-cue] {
+    --flash: var(--cue-shadow), inset 0 0 0 100vmax color-mix(in srgb, var(--cue) 32%, transparent);
+    animation: var(--cue-animation) var(--duration) ease-out;
+  }
+  [data-cue="received"] { animation-delay: 85ms; }
+  [data-transfer]::after {
+    content: "";
+    position: absolute;
+    top: calc(50% - 1.5px);
+    left: calc(50% - 12px);
+    width: 24px;
+    height: 3px;
+    border-radius: 2px;
+    background: linear-gradient(90deg, transparent, var(--accent));
+    pointer-events: none;
+    animation: transfer 170ms ease-out both;
+  }
+  [data-transfer="left"]::after { --dir: -1; }
+}
+@keyframes transfer {
+  from { transform: scaleX(var(--dir, 1)) translateX(-28px); opacity: 0; }
+  45% { opacity: 1; }
+  to { transform: scaleX(var(--dir, 1)) translateX(28px); opacity: 0; }
+}
+@keyframes cue-highlight {
+  0%, 20% { box-shadow: var(--flash); }
+}
+@keyframes cue-replay {
+  0%, 20% { box-shadow: var(--flash); }
+}

@@ -5277,12 +5277,14 @@ dependencies = [
 name = "parallax-gpui"
 version = "0.0.22"
 dependencies = [
+ "dirs 5.0.1",
  "gpui",
  "image",
  "parallax-core",
  "parking_lot",
  "tempfile",
  "unicode-segmentation",
+ "windows 0.61.3",
 ]
 
 [[package]]

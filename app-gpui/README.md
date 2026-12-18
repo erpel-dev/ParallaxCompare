@@ -106,6 +106,16 @@ a whole, and Stage adds what is resolved to the index.
 **Theme.** Follows the system's light or dark appearance; Ctrl+Shift+L or the
 button in the tab bar switches by hand. Syntax colours switch with it.
 
+**Motion.** Copying a difference briefly marks the destination. Undo and redo
+mark the affected lines again. F7 and F8 highlight the landing point and
+overview mark together. A merge choice marks the input and its result, and
+a folder copy highlights matches after the comparison refreshes. Use
+**Reduce motion** in the tab bar for static markers. GPUI checks the
+Windows, macOS or GNOME animation preference at startup when available.
+Toggling the setting saves an override in the user configuration directory
+at `ParallaxCompare/gpui-reduce-motion`. Remove that file to follow the
+system again. The Tauri front end follows the system reduced-motion preference.
+
 ## The same core logic
 
 Both front ends call the same core functions. The Tauri app does it inside its
@@ -149,7 +159,7 @@ Svelte app reads is unchanged.
 
 ## Tests
 
-`cargo test` runs 34 unit and headless UI tests. The UI tests open the views in
+`cargo test` runs unit and headless UI tests. The UI tests open the views in
 GPUI's test window and drive them like a user: F8 to a difference, Alt+→ to
 copy it, Delete and the answer to the prompt, F2 and typing to edit a line,
 Ctrl+S, Ctrl+F and Enter, Ctrl+T and Ctrl+W, Alt+arrows in a merge, the command

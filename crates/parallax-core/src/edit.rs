@@ -47,6 +47,19 @@ pub struct Pos {
 pub struct Edited {
     pub side: Side,
     pub line: usize,
+    /// Present only on a block copy or its undo/redo.
+    pub copy: Option<CopyChange>,
+}
+
+/// Destination document coordinates survive realignment of the diff. When
+/// no lines remain, first is the boundary where the removed lines were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CopyChange {
+    pub side: Side,
+    pub first: usize,
+    pub before: usize,
+    pub after: usize,
+    pub undo: bool,
 }
 
 struct Splice {
@@ -54,6 +67,7 @@ struct Splice {
     at: usize,
     removed: String,
     inserted: String,
+    copy: Option<CopyChange>,
 }
 
 pub struct EditSession {
@@ -228,6 +242,13 @@ impl EditSession {
         };
         // Nothing of the source follows: the target's end follows the source's end.
         let source_ends = self.lines_in(from, rows.end..n).is_none() && !src.ends_with_newline() && !src.is_empty();
+        let copy = CopyChange {
+            side: to,
+            first: target.as_ref().map_or_else(|| self.line_at_row(to, rows.start as u32), |t| t.start),
+            before: target.as_ref().map_or(0, |t| t.len()),
+            after: source.as_ref().map_or(0, |s| s.len()),
+            undo: false,
+        };
         let range = match target {
             Some(t) if t.end >= dst.len() && text.is_empty() && source_ends && t.start > 0 => {
                 dst.lines[t.start - 1].end..dst.text.len()
@@ -249,7 +270,18 @@ impl EditSession {
                 at..at
             }
         };
-        Some(self.apply(to, range, text))
+        // At a splice boundary, a lone CR and an empty LF line would
+        // coalesce into one CRLF. Keep both line breaks, including when
+        // deleting the entire block between them.
+        let left_cr = dst.text[..range.start].ends_with('\r');
+        let right_lf = dst.text[range.end..].starts_with('\n');
+        if left_cr && text.starts_with('\n') {
+            text.insert(0, '\r');
+        }
+        if right_lf && (text.ends_with('\r') || (text.is_empty() && left_cr)) {
+            text.push('\n');
+        }
+        Some(self.splice(to, range, text, Some(copy)))
     }
 
     /// Writes every line break of `side` as `newline` (`"\n"`, `"\r\n"` or `"\r"`).
@@ -329,26 +361,31 @@ impl EditSession {
     }
 
     fn apply(&mut self, side: Side, range: Range<usize>, inserted: String) -> Edited {
+        self.splice(side, range, inserted, None)
+    }
+
+    fn splice(&mut self, side: Side, range: Range<usize>, inserted: String, copy: Option<CopyChange>) -> Edited {
         let at = range.start;
         let removed = self.docs[side.index()].splice(range, &inserted);
         self.unsaved[side.index()].changed();
-        self.undo.push(Splice { side, at, removed, inserted });
+        self.undo.push(Splice { side, at, removed, inserted, copy });
         self.redo.clear();
-        self.finish(side, at)
+        self.finish(side, at, copy)
     }
 
-    fn finish(&mut self, side: Side, at: usize) -> Edited {
+    fn finish(&mut self, side: Side, at: usize, copy: Option<CopyChange>) -> Edited {
         self.rediff();
         let doc = self.doc(side);
         let line = doc.lines.partition_point(|r| r.end < at);
-        Edited { side, line }
+        Edited { side, line, copy }
     }
 
     pub fn undo(&mut self) -> Option<Edited> {
         let s = self.undo.pop()?;
         self.docs[s.side.index()].splice(s.at..s.at + s.inserted.len(), &s.removed);
         self.unsaved[s.side.index()].changed();
-        let edited = self.finish(s.side, s.at);
+        let copy = s.copy.map(|c| CopyChange { before: c.after, after: c.before, undo: true, ..c });
+        let edited = self.finish(s.side, s.at, copy);
         self.redo.push(s);
         Some(edited)
     }
@@ -357,7 +394,7 @@ impl EditSession {
         let s = self.redo.pop()?;
         self.docs[s.side.index()].splice(s.at..s.at + s.removed.len(), &s.inserted);
         self.unsaved[s.side.index()].changed();
-        let edited = self.finish(s.side, s.at);
+        let edited = self.finish(s.side, s.at, s.copy);
         self.undo.push(s);
         Some(edited)
     }
@@ -368,6 +405,16 @@ impl EditSession {
             .iter()
             .find_map(|r| pick(r, side))
             .map_or(self.doc(side).len(), |l| l as usize)
+    }
+
+    /// Anchor an EOF removal to the last real line, before any trailing
+    /// filler rows. An empty destination starts at the top of the grid.
+    pub fn copy_row(&self, copy: CopyChange) -> u32 {
+        let len = self.doc(copy.side).len();
+        if len == 0 {
+            return 0;
+        }
+        self.row_of_line(copy.side, copy.first.min(len - 1))
     }
 
     /// The row showing `line` of `side`; past the end, the last row.
@@ -414,6 +461,57 @@ mod tests {
         assert!(!s.is_dirty(Side::Left));
         s.undo().unwrap();
         assert!(s.is_dirty(Side::Left), "undoing past a save is a change");
+    }
+
+    #[test]
+    fn copied_span_tracks_the_destination_across_history() {
+        for (a, b, first, before, after) in [
+            ("a\nb\nc\nd\n", "a\nx\nd\n", 1, 1, 2),
+            ("a\nb\n", "a\n", 1, 0, 1),
+            ("a\n", "a\nb\n", 1, 1, 0),
+            ("", "b\nc\n", 0, 2, 0),
+        ] {
+            for side in [Side::Left, Side::Right] {
+                let mut s = if side == Side::Right { session(a, b) } else { session(b, a) };
+                let block = &s.diff().sections[0];
+                let copied = s.copy_rows(block.start..block.end, side).unwrap().copy.unwrap();
+                assert_eq!(copied, CopyChange { side, first, before, after, undo: false });
+                assert_eq!(text(&s, side), a);
+                assert_eq!(
+                    s.undo().unwrap().copy,
+                    Some(CopyChange { before: after, after: before, undo: true, ..copied })
+                );
+                assert_eq!(text(&s, side), b);
+                assert_eq!(s.redo().unwrap().copy, Some(copied));
+            }
+        }
+    }
+
+    #[test]
+    fn undo_append_anchors_before_trailing_fillers() {
+        for prefix in ["", "a\nb\n"] {
+            let mut s = session(prefix, &format!("{prefix}x\ny\nz\n"));
+            let first = s.doc(Side::Left).len();
+            s.copy_rows(first as u32..first as u32 + 3, Side::Left).unwrap();
+            let removed = s.undo().unwrap().copy.unwrap();
+            assert_eq!(removed.after, 0);
+            assert_eq!(s.copy_row(removed), first.saturating_sub(1) as u32);
+        }
+    }
+
+    #[test]
+    fn copying_a_blank_line_after_lone_cr_keeps_both_breaks() {
+        let original = "c\n\nc\nc\nb\r";
+        let mut s = session("\nd\nb\n\n", original);
+        let before = s.doc(Side::Right).len();
+        let change = s.copy_rows(5..6, Side::Right).unwrap().copy.unwrap();
+        assert_eq!((change.first, change.before, change.after), (before, 0, 1));
+        assert_eq!(s.doc(Side::Right).len(), before + 1);
+        assert_eq!(s.doc(Side::Right).line(before), "");
+        s.undo().unwrap();
+        assert_eq!(text(&s, Side::Right), original);
+        s.redo().unwrap();
+        assert_eq!(s.doc(Side::Right).len(), before + 1);
     }
 
     #[test]

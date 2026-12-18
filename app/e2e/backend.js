@@ -90,7 +90,25 @@
     { k: "equal", l: line(0, "shared"), r: line(0, "shared") },
     { k: "changed", l: line(1, "different"), r: line(1, "needle") },
   ];
-  const fileSide = { exists: true, size: 14, binary: false, encoding: "UTF-8", lineEnding: "LF", bom: false, lines: 2, editable: false };
+  const original = structuredClone(fileRows[1]);
+  function editResult(undo, to = "right") {
+    const row = fileRows[1];
+    if (undo) Object.assign(row, original);
+    else {
+      row.k = "equal";
+      row[to === "left" ? "l" : "r"] = row[to === "left" ? "r" : "l"];
+    }
+    return {
+      rows: 2, sections: undo ? [{ start: 1, end: 2 }] : [],
+      rowRuns: fileRows.map((r, i) => ({ start: i, end: i + 1, kind: r.k })),
+      stats: { changed: +undo, added: 0, removed: 0, minor: 0 },
+      lines: [2, 2], dirty: [!undo && to === "left", !undo && to === "right"], exists: [true, true],
+      canUndo: !undo, canRedo: undo, identical: !undo, lineEndings: ["LF", "LF"], focusRow: 1,
+      copy: { side: to, first: 1, before: 1, after: 1, undo }, caret: null, sizes: [14, 14], problems: [null, null],
+    };
+  }
+  let copiedTo;
+  const fileSide = { exists: true, size: 14, binary: false, encoding: "UTF-8", lineEnding: "LF", bom: false, lines: 2, editable: scenario.has("motion") };
   const ecucRows = [{ k: "equal", l: line(0, "{}"), r: line(0, "{}") }];
   const pendingSearches = new Map();
   const listeners = new Map();
@@ -111,10 +129,39 @@
     }
   }
 
+  let choice = "unresolved";
+  const distant = scenario.has("distant");
+  const gap = Array.from({ length: distant ? 249 : 0 }, (_, i) => line(i + 1, "unchanged"));
+  const conflict = (n) => ({ k: "conflict", i: n ? 2 : 0, l: line(n, "local text"), b: line(n, "base text"), r: line(n, "remote text") });
+  const result = (i, c) => [null, line(i ? 250 : 0, c + " text")].map((l) => ({ l, c, i, k: "conflict" }));
+  const merge = () => ({
+    id: 8, title: "client.ts", output: "out.ts", labels: ["Local", "Base", "Remote"],
+    syntax: null, inputRows: distant ? 251 : 1, resultRows: distant ? 253 : 2,
+    blockRows: distant ? [[0, 0], [1, 2], [250, 251]] : [[0, 0]],
+    stats: { automatic: 0, conflicts: 1 + Number(distant), unresolved: Number(distant) + Number(choice === "unresolved") },
+    conflicts: [
+      { block: 0, choice, inputRow: 0, resultRow: 0, suggestion: false, partial: false },
+      ...(distant ? [{ block: 2, choice: "unresolved", inputRow: 250, resultRow: 251, suggestion: false, partial: false }] : []),
+    ],
+    dirty: choice !== "unresolved", clean: !distant && choice !== "unresolved", canUndo: choice !== "unresolved",
+    canRedo: false, gitResult: false, startup: false, repo: null, structured: null, suggestions: [], encoding: "UTF-8",
+  });
+
   const calls = [];
   const commands = {
     app_info: () => ({ version: "0.0.0", revision: "test", os: "linux", arch: "x86_64", tempDir: "/tmp" }),
-    startup_request: () => ({ kind: "compare", left: { type: "local", path: "/work/left" }, right: { type: "local", path: "/work/right" }, mergeBase: false }),
+    open_merge: merge,
+    merge_input_rows: ({ start, count }) => [
+      conflict(0), ...gap.map((l) => ({ l, b: l, r: l, i: 1, k: "unchanged" })), ...(distant ? [conflict(250)] : []),
+    ].slice(start, start + count),
+    merge_result_rows: ({ start, count }) => [
+      ...result(0, choice), ...gap.map((l) => ({ l, c: "auto", i: 1, k: "unchanged" })), ...(distant ? result(2, "unresolved") : []),
+    ].slice(start, start + count),
+    merge_resolve: (args) => {
+      choice = args.choice;
+      return merge();
+    },
+    startup_request: () => scenario.has("merge-motion") ? { kind: "merge" } : ({ kind: "compare", left: { type: "local", path: "/work/left" }, right: { type: "local", path: "/work/right" }, mergeBase: false }),
     pull_request_tools: () => ({ host: "github.com", git: { state: "ok", detail: "git" }, gh: { state: "ok", detail: "gh" }, account: null }),
     resolve_pull_request: () => ({ ...pullRequest, left: { type: "gitRev", repo: "/work/left", rev: "base" }, right: { type: "gitRev", repo: "/work/right", rev: "head" } }),
     pull_request_conversation: () => ({ ...pullRequest, state: "OPEN", head: "head", pinnedHead: "head", reviews: [], comments: [], threads: [], annotations: [], checks, truncated: false, id: "pr42", viewer: "reviewer", canComment: true, own: false, review: null, files: {} }),
@@ -159,6 +206,24 @@
       return result;
     },
     refresh_paths: ({ paths }) => paths.map((p) => (find(p) ? entry(find(p)) : null)),
+    copy_rows: ({ to }) => {
+      copiedTo = to;
+      return editResult(false, to);
+    },
+    undo: () => editResult(true, copiedTo),
+    redo: () => editResult(false, copiedTo),
+    copy_entries: ({ paths }) => {
+      if (scenario.has("hold-copy")) return new Promise((resolve) => {
+        window.__backend.finishCopy = () => resolve({ nodes: paths.map((p) => entry(find(p))), error: null, notTrashed: [] });
+      });
+      const error = scenario.has("copy-error") ? "Permission denied" : null;
+      const nodes = paths.map((p) => {
+        const node = find(p);
+        if (!error) Object.assign(node, { right: file(), status: "same" });
+        return entry(node);
+      });
+      return { nodes, error, notTrashed: [] };
+    },
     delete_entries: ({ paths, left }) => ({ nodes: paths.map((p) => remove(p, left)), error: null, notTrashed: [] }),
     open_file_diff: ({ view: requested }) => {
       const view = arxml ? requested ?? "arxmlStructure" : "text";
@@ -215,6 +280,9 @@
   window.__backend = {
     calls,
     count: (name) => calls.filter((c) => c.command === name).length,
+    emit(event, payload) {
+      for (const handler of listeners.get(event) ?? []) window["_" + handler]({ event, payload });
+    },
     holdRefresh() { holdRefresh = true; },
     holdNextExpand(path) { holdExpand = path; },
     finishExpand() { finishExpand(); },

@@ -17,13 +17,14 @@ use gpui::{
     TextRun, UniformListScrollHandle, Window, div, img, point, prelude::*, px, uniform_list,
 };
 use parallax_core::convert::View;
-use parallax_core::edit::Side;
+use parallax_core::edit::{CopyChange, Side};
 use parallax_core::highlight::Span;
 use parallax_core::rows::{LineView, RowView};
 use parallax_core::search::{Hit, SearchOptions};
 use parallax_core::textdiff::{DiffOptions, RowKind, WhitespaceMode};
 
 use crate::actions::*;
+use crate::feedback::{Cue, Highlight};
 use crate::input::{InputEvent, TextInput};
 use crate::menu::{self, Item, Menu};
 use crate::session::{self, FileDiff, SIDES, SaveError, Session};
@@ -69,7 +70,35 @@ struct FindState {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+    Jump,
+    Copy(CopyChange, u32),
+}
+
+impl Target {
+    fn highlight(self, side: Side, ctx: &RowContext, number: Option<u32>) -> Option<Highlight> {
+        match self {
+            Self::Jump if ctx.current => Some(Highlight::Jump),
+            Self::Copy(c, row) if c.side == side => {
+                if c.after == 0 {
+                    let end = number.is_some_and(|n| (n as usize) < c.first);
+                    return (ctx.index == row).then_some(if end { Highlight::End } else { Highlight::Boundary });
+                }
+                let line = number? as usize;
+                (c.first..c.first + c.after).contains(&line).then_some(if c.undo {
+                    Highlight::Undo
+                } else {
+                    Highlight::Received
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 pub struct TextView {
+    cue: Option<Cue<Target>>,
     session: Arc<Session>,
     path: String,
     title: SharedString,
@@ -131,6 +160,7 @@ impl TextView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = TextView {
+            cue: None,
             session,
             path,
             title,
@@ -159,6 +189,7 @@ impl TextView {
 
     /// Opens the files (again) in the requested view, on a background thread.
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.cue = None;
         let started = Instant::now();
         let (session, path, requested, options) =
             (self.session.clone(), self.path.clone(), self.requested, self.options);
@@ -228,6 +259,8 @@ impl TextView {
             Some(i) => (i + n - 1) % n,
         };
         let row = diff.sections()[next].start as usize;
+        self.message = None;
+        self.cue = Some(Cue::new(Target::Jump, cx));
         self.current = Some(next);
         self.scroll.scroll_to_item(row, ScrollStrategy::Center);
         cx.notify();
@@ -254,23 +287,51 @@ impl TextView {
         if !diff.editable[to as usize] {
             return self.say(format!("The {} side cannot be edited.", side_name(to)), cx);
         }
-        if diff.copy_rows(rows, to) {
+        if let Some(edited) = diff.copy_rows(rows, to) {
             let n = diff.sections().len();
             self.current = self.current.map(|i| i.min(n.saturating_sub(1))).filter(|_| n > 0);
             self.search_again(cx);
-            self.say(format!("Copied the difference to the {} side.", side_name(to)), cx);
+            self.show_edit(edited.copy, false, cx);
         }
     }
 
     fn undo(&mut self, redo: bool, cx: &mut Context<Self>) {
         let Some(diff) = self.diff_mut() else { return };
         let done = if redo { diff.redo() } else { diff.undo() };
-        if done {
+        if let Some(edited) = done {
             let n = diff.sections().len();
             self.current = self.current.filter(|&i| i < n);
             self.search_again(cx);
-            self.say(if redo { "Redone." } else { "Undone." }, cx);
+            self.show_edit(edited.copy, redo, cx);
         }
+    }
+
+    fn show_edit(&mut self, copy: Option<CopyChange>, redo: bool, cx: &mut Context<Self>) {
+        self.cue = None;
+        let Some(c) = copy else {
+            return self.say(if redo { "Redone." } else { "Undone." }, cx);
+        };
+        let Some(diff) = self.diff() else { return };
+        let row = diff.edit.copy_row(c);
+        let side = side_name(c.side);
+        let n = if c.after == 0 { c.before } else { c.after };
+        let lines = if n == 1 { "line" } else { "lines" };
+        let verb = if c.after == 0 {
+            "Removed"
+        } else if c.undo {
+            "Restored"
+        } else {
+            "Copied"
+        };
+        let prefix = if c.undo {
+            "Undo · "
+        } else if c.side == Side::Left {
+            "Right → Left · "
+        } else {
+            "Left → Right · "
+        };
+        self.cue = Some(Cue::new(Target::Copy(c, row), cx));
+        self.say(format!("{prefix}{verb} {n} {lines} on the {side}."), cx);
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -429,6 +490,7 @@ impl TextView {
                 let text = input.read(cx).text().to_string();
                 if let Some(diff) = this.diff_mut() {
                     diff.replace_row(side, row, &text);
+                    this.cue = None;
                 }
                 this.editing = None;
                 window.focus(&this.focus);
@@ -526,6 +588,7 @@ impl TextView {
     }
 
     fn set_options(&mut self, options: DiffOptions, cx: &mut Context<Self>) {
+        self.cue = None;
         self.options = options;
         if let Some(diff) = self.diff_mut() {
             diff.set_options(options);
@@ -541,6 +604,7 @@ impl TextView {
     }
 
     fn on_wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.cue = None;
         let delta = event.delta.pixel_delta(px(style::text_row()));
         let dx = if event.modifiers.shift { -f32::from(delta.y) } else { -f32::from(delta.x) };
         if dx != 0.0 {
@@ -669,6 +733,10 @@ impl TextView {
     }
 
     fn render_row(&self, row: &RowView, ctx: RowContext, mono: &Font, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let trace = self.cue.as_ref().and_then(|cue| match cue.target {
+            Target::Copy(c, row) if !c.undo && row == ctx.index => cue.trace(c.side == Side::Right),
+            _ => None,
+        });
         // The font again on the row: see FolderView::render_row.
         div()
             .id(("row", ctx.index as usize))
@@ -679,7 +747,7 @@ impl TextView {
             .text_size(px(style::code_size()))
             .child(div().w(px(3.)).h_full().when(ctx.current, |d| d.bg(style::accent())))
             .child(self.render_side(row.left.as_ref(), row.kind, Side::Left, &ctx, mono, cx))
-            .child(div().w(px(1.)).h_full().bg(style::line()))
+            .child(div().w(px(1.)).h_full().relative().bg(style::line()).children(trace))
             .child(self.render_side(row.right.as_ref(), row.kind, Side::Right, &ctx, mono, cx))
             .into_any_element()
     }
@@ -699,7 +767,13 @@ impl TextView {
             background = style::selection();
         }
         let row = ctx.index;
+        let overlay = self
+            .cue
+            .as_ref()
+            .and_then(|cue| cue.target.highlight(side, ctx, line.map(|l| l.number)).map(|kind| cue.overlay(kind)));
         let base = style::fill(div(), background)
+            .relative()
+            .children(overlay)
             .id(("side", row as usize * 2 + side as usize))
             .flex_1()
             .w_0()
@@ -1016,6 +1090,7 @@ impl TextView {
             };
             marks.push((i, top, (s.end - s.start) as f32 / total, color));
         }
+        let landing = self.cue.as_ref().filter(|cue| matches!(cue.target, Target::Jump));
         div()
             .w(px(12.))
             .h_full()
@@ -1034,6 +1109,7 @@ impl TextView {
                     .h(gpui::relative(height))
                     .min_h(px(3.))
                     .bg(color)
+                    .when(self.current == Some(i) && landing.is_some(), |d| d.min_h(px(6.)).bg(style::fg()))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.current = Some(i.saturating_sub(1));
@@ -1335,6 +1411,8 @@ pub(crate) fn styled_line(
 
 impl Render for TextView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let duration = if matches!(self.cue.as_ref().map(|c| c.target), Some(Target::Jump)) { 310. } else { 465. };
+        Cue::advance(&mut self.cue, window, cx, duration);
         let viewport = window.viewport_size();
         let mono = style::mono(cx);
         let body = match &self.state {
@@ -1559,16 +1637,27 @@ mod ui_tests {
         cx.update(|window, cx| window.focus(&view.read(cx).focus));
 
         // F8 to the first difference, Alt+← copies it to the left.
-        cx.simulate_keystrokes("f8 alt-left");
+        cx.simulate_keystrokes("f8");
+        view.read_with(cx, |v, _| assert!(matches!(v.cue.as_ref().unwrap().target, Target::Jump)));
+        cx.simulate_keystrokes("alt-left");
         view.read_with(cx, |view, _| {
             let diff = view.diff().unwrap();
             assert_eq!(diff.sections().len(), 1);
             assert!(diff.dirty(Side::Left));
+            let Target::Copy(c, row) = view.cue.as_ref().unwrap().target else { panic!("missing copy cue") };
+            assert_eq!((c.side, row, c.after, c.undo), (Side::Left, 1, 1, false));
         });
         // Ctrl+Z undoes it, Ctrl+Y does it again.
         cx.simulate_keystrokes("ctrl-z");
-        view.read_with(cx, |view, _| assert_eq!(view.diff().unwrap().sections().len(), 2));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.diff().unwrap().sections().len(), 2);
+            assert!(matches!(view.cue.as_ref().unwrap().target, Target::Copy(c, 1) if c.undo));
+        });
         cx.simulate_keystrokes("ctrl-y");
+        view.read_with(cx, |v, _| assert!(matches!(v.cue.as_ref().unwrap().target, Target::Copy(c, 1) if !c.undo)));
+        cx.executor().advance_clock(std::time::Duration::from_millis(1000));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.cue.is_none(), "the marker expires without another command"));
 
         // Edit the first line on the left: select it, F2, type, Enter.
         view.update(cx, |view, cx| view.select_row(Side::Left, 0, false, cx));
@@ -1623,6 +1712,16 @@ mod ui_tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.focus(&view.read(cx).focus));
         (dir, view, cx)
+    }
+
+    #[gpui::test]
+    fn undo_append_marks_the_last_real_row(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = open(cx, "a\nb\n", "a\nb\nx\ny\nz\n");
+        cx.simulate_keystrokes("f8 alt-left ctrl-z");
+        view.read_with(cx, |v, _| {
+            let Target::Copy(c, row) = v.cue.as_ref().unwrap().target else { panic!("missing undo cue") };
+            assert_eq!((c.side, c.first, c.after, c.undo, row), (Side::Left, 2, 0, true, 1));
+        });
     }
 
     fn edit_line(view: &Entity<TextView>, cx: &mut gpui::VisualTestContext, side: Side, row: u32, text: &str) {

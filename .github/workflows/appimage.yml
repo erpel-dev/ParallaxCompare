@@ -70,6 +70,24 @@ jobs:
       - name: Self-test
         run: scripts/appimage-self-test.sh appimage/*.AppImage
 
+  # GPUI has its own Cargo workspace, outside the main CI test matrix.
+  test-gpui:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI build dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y $GPUI_BUILD_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app-gpui
+      - name: Run unit and headless UI tests
+        working-directory: app-gpui
+        run: cargo test --locked
+
   build-gpui:
     runs-on: ubuntu-22.04
     steps:

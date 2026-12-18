@@ -7,6 +7,7 @@
 
 mod actions;
 mod conflicts_view;
+mod feedback;
 mod folder;
 mod input;
 mod menu;
@@ -86,6 +87,7 @@ fn main() {
     };
     Application::new().run(move |cx: &mut App| {
         style::init(cx);
+        feedback::init(cx);
         cx.bind_keys(actions::bindings());
         cx.bind_keys(input::bindings());
         // The window asks about unsaved edits first (see Root); this is for when

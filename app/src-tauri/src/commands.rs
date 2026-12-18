@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use parallax_core::compare::{self, CompareOptions, Control, Excludes, Node, Summary};
 use parallax_core::convert::{self, View, syntax};
-use parallax_core::edit::{EditSession, Edited, Pos, Side};
+use parallax_core::edit::{CopyChange, EditSession, Edited, Pos, Side};
 use parallax_core::file_view::FULL_COMPARE_LIMIT;
 use parallax_core::highlight::{self, DocHighlighter, ThemeKind};
 use parallax_core::ops::Removal;
@@ -817,10 +817,18 @@ pub struct OpResult {
     not_trashed: Vec<String>,
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OpProgress {
+// One folder tab can issue several writes in sequence. Events from
+// the previous write may arrive after its command has returned.
+#[derive(Clone, Copy, Serialize, serde::Deserialize)]
+pub struct Operation {
     session: u64,
+    sequence: u64,
+}
+
+#[derive(Clone, Serialize)]
+struct OpProgress {
+    #[serde(flatten)]
+    operation: Operation,
     done: u64,
     total: u64,
 }
@@ -828,7 +836,7 @@ struct OpProgress {
 /// Runs a copy or delete with progress events and a cancel handle.
 async fn run_op(
     app: AppHandle,
-    session_id: u64,
+    operation: Operation,
     session: Arc<Session>,
     paths: Vec<String>,
     options: CompareOptions,
@@ -838,12 +846,12 @@ async fn run_op(
     *session.op.lock() = progress.clone();
     let done = Arc::new(AtomicBool::new(false));
     {
-        let (done, progress) = (done.clone(), progress.clone());
+        let (done, progress, app) = (done.clone(), progress.clone(), app.clone());
         std::thread::spawn(move || {
             while !done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(150));
                 let (d, t) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
-                let _ = app.emit("op-progress", OpProgress { session: session_id, done: d, total: t.max(d) });
+                let _ = app.emit("op-progress", OpProgress { operation, done: d, total: t.max(d) });
             }
         });
     }
@@ -851,6 +859,9 @@ async fn run_op(
         let guard = session.writing(&paths);
         let outcome = op(&session, &paths, &progress);
         drop(guard);
+        if outcome.is_ok() {
+            let _ = app.emit("op-checking", operation);
+        }
         let (error, not_trashed) = match outcome {
             Ok(not_trashed) => (None, not_trashed),
             Err(e) => (Some(err(e)), Vec::new()),
@@ -887,15 +898,15 @@ fn refresh(session: &Session, paths: &[String], options: &CompareOptions) -> Vec
 pub async fn copy_entries(
     app: AppHandle,
     state: State<'_, AppState>,
-    id: u64,
+    operation: Operation,
     paths: Vec<String>,
     to_right: bool,
     options: CompareOptions,
 ) -> CmdResult<OpResult> {
     check_writable_paths(&paths)?;
-    let session = state.session(id)?;
+    let session = state.session(operation.session)?;
     let filter = compare::Filter::new(&options).map_err(err)?;
-    run_op(app, id, session, paths, options, move |s, paths, progress| {
+    run_op(app, operation, session, paths, options, move |s, paths, progress| {
         let (from, to) = if to_right { (&s.left, &s.right) } else { (&s.right, &s.left) };
         parallax_core::ops::copy(from, to, paths, &filter, progress).map(|_| Vec::new())
     })
@@ -939,15 +950,15 @@ pub async fn compare_pairs(
 pub async fn copy_file_as(
     app: AppHandle,
     state: State<'_, AppState>,
-    id: u64,
+    operation: Operation,
     from: String,
     to: String,
     to_right: bool,
     options: CompareOptions,
 ) -> CmdResult<OpResult> {
     check_writable_paths(&[from.clone(), to.clone()])?;
-    let session = state.session(id)?;
-    run_op(app, id, session, vec![to.clone()], options, move |s, _, progress| {
+    let session = state.session(operation.session)?;
+    run_op(app, operation, session, vec![to.clone()], options, move |s, _, progress| {
         let (src, dst) = if to_right { (&s.left, &s.right) } else { (&s.right, &s.left) };
         parallax_core::ops::copy_file_as(src, dst, &from, &to, progress).map(|_| Vec::new())
     })
@@ -959,16 +970,16 @@ pub async fn copy_file_as(
 pub async fn delete_entries(
     app: AppHandle,
     state: State<'_, AppState>,
-    id: u64,
+    operation: Operation,
     paths: Vec<String>,
     left: bool,
     permanent: bool,
     options: CompareOptions,
 ) -> CmdResult<OpResult> {
     check_writable_paths(&paths)?;
-    let session = state.session(id)?;
+    let session = state.session(operation.session)?;
     let removal = if permanent { Removal::Permanent } else { Removal::Trash };
-    run_op(app, id, session, paths, options, move |s, paths, progress| {
+    run_op(app, operation, session, paths, options, move |s, paths, progress| {
         parallax_core::ops::delete(if left { &s.left } else { &s.right }, paths, removal, progress)
     })
     .await
@@ -1494,6 +1505,7 @@ pub struct EditInfo {
     line_endings: [LineEnding; 2],
     /// The row where the edit happened, to bring it into view.
     focus_row: Option<u32>,
+    copy: Option<CopyChange>,
     /// Where typing continues after an edit from the line editor.
     caret: Option<Caret>,
     /// Per side: why the edited text would not be a well-formed file of its kind.
@@ -1536,7 +1548,8 @@ fn edit_info(fd: &FileDiff, focus: Option<Edited>, caret: Option<(Side, usize)>)
         // Equal text of a converted view says nothing about the bytes.
         identical: fd.view == View::Text && e.doc(Side::Left).text == e.doc(Side::Right).text,
         line_endings: SIDES.map(|s| e.doc(s).line_ending),
-        focus_row: focus.map(|f| e.row_of_line(f.side, f.line)),
+        focus_row: focus.map(|f| f.copy.map_or_else(|| e.row_of_line(f.side, f.line), |c| e.copy_row(c))),
+        copy: focus.and_then(|f| f.copy),
         caret,
         sizes: fd.sizes,
         stale: false,
