@@ -11,7 +11,7 @@ use std::sync::mpsc;
 
 use parallax_core::compare::{self, CompareOptions, Control, Node, Status, Summary};
 use parallax_core::convert::{self, ImageDiff, View};
-use parallax_core::edit::{EditSession, Side};
+use parallax_core::edit::{EditSession, Edited, Side};
 use parallax_core::file_view;
 use parallax_core::highlight::{self, DocHighlighter, ThemeKind};
 use parallax_core::ops::{self, Removal};
@@ -431,27 +431,27 @@ impl FileDiff {
     }
 
     /// Highlighting is stale from the edited line on.
-    fn edited(&mut self, edited: Option<parallax_core::edit::Edited>) -> bool {
-        let Some(edited) = edited else { return false };
+    fn edited(&mut self, edited: Option<Edited>) -> Option<Edited> {
+        let edited = edited?;
         self.highlighters[edited.side as usize].invalidate_from(edited.line);
-        true
+        Some(edited)
     }
 
     /// Copies the rows of a difference to one side, as `copy_rows` does.
-    pub fn copy_rows(&mut self, rows: std::ops::Range<u32>, to: Side) -> bool {
+    pub fn copy_rows(&mut self, rows: std::ops::Range<u32>, to: Side) -> Option<Edited> {
         if !self.editable[to as usize] {
-            return false;
+            return None;
         }
         let edited = self.edit.copy_rows(rows, to);
         self.edited(edited)
     }
 
-    pub fn undo(&mut self) -> bool {
+    pub fn undo(&mut self) -> Option<Edited> {
         let edited = self.edit.undo();
         self.edited(edited)
     }
 
-    pub fn redo(&mut self) -> bool {
+    pub fn redo(&mut self) -> Option<Edited> {
         let edited = self.edit.redo();
         self.edited(edited)
     }
@@ -468,7 +468,7 @@ impl FileDiff {
             return false;
         }
         let edited = self.edit.replace_rows(side, row..row + 1, text, true);
-        self.edited(edited)
+        self.edited(edited).is_some()
     }
 
     /// Diffs again with other whitespace and case rules; the view keeps its own keying.
@@ -566,12 +566,12 @@ mod tests {
         // The changed line and the added line are two differences.
         assert_eq!(diff.sections().len(), 2);
         while let Some(section) = diff.sections().first().cloned() {
-            assert!(diff.copy_rows(section.start..section.end, Side::Left));
+            assert!(diff.copy_rows(section.start..section.end, Side::Left).is_some());
         }
         assert!(diff.dirty(Side::Left));
-        assert!(diff.undo());
+        assert!(diff.undo().is_some());
         assert_eq!(diff.sections().len(), 1, "undo brings back the last difference copied");
-        assert!(diff.redo());
+        assert!(diff.redo().is_some());
         assert!(diff.sections().is_empty());
         diff.save(&session, Side::Left, false).unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("l/a.txt")).unwrap(), "one\nTWO\nthree\nfour\n");
@@ -625,7 +625,7 @@ mod tests {
         let before = diff.sections().len();
         assert!(before > 0);
         let first = diff.sections()[0].clone();
-        assert!(diff.copy_rows(first.start..first.end, Side::Left));
+        assert!(diff.copy_rows(first.start..first.end, Side::Left).is_some());
         diff.save(&session, Side::Left, false).unwrap();
         // The saved file is still ARXML, and read again it has one difference less.
         let saved = std::fs::read_to_string(dir.path().join("l/Can.arxml")).unwrap();

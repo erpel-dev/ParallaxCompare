@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use parallax_core::compare::{self, CompareOptions, Control, Excludes, Node, Summary};
 use parallax_core::convert::{self, View, syntax};
-use parallax_core::edit::{EditSession, Edited, Pos, Side};
+use parallax_core::edit::{CopyChange, EditSession, Edited, Pos, Side};
 use parallax_core::file_view::FULL_COMPARE_LIMIT;
 use parallax_core::highlight::{self, DocHighlighter, ThemeKind};
 use parallax_core::ops::Removal;
@@ -838,7 +838,7 @@ async fn run_op(
     *session.op.lock() = progress.clone();
     let done = Arc::new(AtomicBool::new(false));
     {
-        let (done, progress) = (done.clone(), progress.clone());
+        let (done, progress, app) = (done.clone(), progress.clone(), app.clone());
         std::thread::spawn(move || {
             while !done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(150));
@@ -851,6 +851,9 @@ async fn run_op(
         let guard = session.writing(&paths);
         let outcome = op(&session, &paths, &progress);
         drop(guard);
+        if outcome.is_ok() {
+            let _ = app.emit("op-checking", session_id);
+        }
         let (error, not_trashed) = match outcome {
             Ok(not_trashed) => (None, not_trashed),
             Err(e) => (Some(err(e)), Vec::new()),
@@ -1494,6 +1497,7 @@ pub struct EditInfo {
     line_endings: [LineEnding; 2],
     /// The row where the edit happened, to bring it into view.
     focus_row: Option<u32>,
+    copy: Option<CopyChange>,
     /// Where typing continues after an edit from the line editor.
     caret: Option<Caret>,
     /// Per side: why the edited text would not be a well-formed file of its kind.
@@ -1536,7 +1540,8 @@ fn edit_info(fd: &FileDiff, focus: Option<Edited>, caret: Option<(Side, usize)>)
         // Equal text of a converted view says nothing about the bytes.
         identical: fd.view == View::Text && e.doc(Side::Left).text == e.doc(Side::Right).text,
         line_endings: SIDES.map(|s| e.doc(s).line_ending),
-        focus_row: focus.map(|f| e.row_of_line(f.side, f.line)),
+        focus_row: focus.map(|f| e.row_of_line(f.side, f.copy.map_or(f.line, |c| c.first))),
+        copy: focus.and_then(|f| f.copy),
         caret,
         sizes: fd.sizes,
         stale: false,

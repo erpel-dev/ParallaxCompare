@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Feedback } from "./feedback.svelte";
   import { summarizeErrors, exportErrors } from "./errorSummary";
   import { indexRows, selectionTargets, visibleSelection } from "./selection";
   import { splitPatterns, joinPatterns } from "./patterns";
@@ -135,7 +136,8 @@
   let excludesError = $state("");
   let busy = $state("");
   /** A running copy or delete: what it is, and its progress. */
-  let op = $state<{ label: string; done: number; total: number } | null>(null);
+  const feedback = new Feedback<{ paths: Set<string>; side: number }>();
+  let op = $state<{ label: string; done: number; total: number; checking?: boolean } | null>(null);
   /** Paths changed on disk while a compare or an operation was running. */
   let deferred = new Set<string>();
   let deferredFull = false;
@@ -841,6 +843,9 @@
           version++;
         }
       }),
+      listen<number>("op-checking", (e) => {
+        if (op && e.payload === session.id) op.checking = true;
+      }),
       listen<{ session: number; done: number; total: number }>("op-progress", (e) => {
         if (e.payload.session === session.id && op) op = { ...op, done: e.payload.done, total: e.payload.total };
       }),
@@ -1095,12 +1100,17 @@
   }
 
   /** Runs a copy or delete, showing its progress, then the refreshed rows. */
-  async function runOp(label: string, paths: string[], call: () => Promise<OpResult>): Promise<OpResult | null> {
+  async function runOp(label: string, paths: string[], call: () => Promise<OpResult>, toRight?: boolean): Promise<OpResult | null> {
+    feedback.show(null);
     op = { label, done: 0, total: 0 };
     error = "";
     try {
       const r = await call();
       applyResult(paths, r);
+      if (toRight !== undefined && !r.error) {
+        const matches = paths.filter((_, i) => r.nodes[i]?.status === "same");
+        if (matches.length) feedback.show({ paths: new Set(matches), side: toRight ? 1 : 0 });
+      }
       return r;
     } catch (e) {
       error = String(e);
@@ -1140,7 +1150,7 @@
       }
       for (const r of pairs) {
         const [from, to] = toRight ? [r.path, r.rightPath] : [r.rightPath, r.path];
-        await runOp(`Copying ${from}`, [to], () => api.copyFileAs(session.id, from, to, toRight, $state.snapshot(options)));
+        await runOp(`Copying ${from}`, [to], () => api.copyFileAs(session.id, from, to, toRight, $state.snapshot(options)), toRight);
       }
     }
     if (!paths.length) return;
@@ -1167,7 +1177,7 @@
       if (!ok) return;
     }
     const what = paths.length === 1 ? paths[0] : `${paths.length} items`;
-    await runOp(`Copying ${what}`, paths, () => api.copyEntries(session.id, paths, toRight, $state.snapshot(options)));
+    await runOp(`Copying ${what}`, paths, () => api.copyEntries(session.id, paths, toRight, $state.snapshot(options)), toRight);
   }
 
   /** Whether `path` lies inside an archive on that side, where deleting is for good. */
@@ -1708,7 +1718,9 @@
               {#if side}
                 {@const other = i === 0 ? row.node.right : row.node.left}
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
-                <div class="side" class:r={i === 1} class:ignored={side.ignored} data-side={i === 0 ? "left" : "right"} onmousedown={() => (activeSide = i === 0 ? "left" : "right")} oncontextmenu={(e) => { e.preventDefault(); rowMenu(row.path, i === 0 ? "left" : "right", e.clientX, e.clientY); }}>
+                <div class="side"
+                  data-cue={feedback.value?.side === i && row.node.status === "same" && feedback.value.paths.has(i === 1 ? row.rightPath ?? row.path : row.path) ? "verified" : undefined}
+                  class:r={i === 1} class:ignored={side.ignored} data-side={i === 0 ? "left" : "right"} onmousedown={() => (activeSide = i === 0 ? "left" : "right")} oncontextmenu={(e) => { e.preventDefault(); rowMenu(row.path, i === 0 ? "left" : "right", e.clientX, e.clientY); }}>
                   <span class="name" style:padding-left="{indent(row.depth)}px" title={row.depth > DEEP ? `Level ${row.depth + 1}: ${shown(row.path)}` : undefined}>
                     {#if row.container}
                       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -1781,8 +1793,12 @@
     {/if}
     {#if busy}<span>{busy}</span>{/if}
     {#if op}
+      {#if op.checking}
+        <span role="status">Checking updated files…</span>
+      {:else}
       <span>{op.label}…{op.total ? ` ${op.done.toLocaleString()} / ${op.total.toLocaleString()}` : ""}</span>
       <button class="small" onclick={() => api.cancelOp(session.id)}>Cancel</button>
+      {/if}
     {/if}
   </div>
   {#if menu}

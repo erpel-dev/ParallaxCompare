@@ -450,3 +450,42 @@ test('two filter changes in a row on a large tree end at the second', async () =
   assert.match(await statusLine(), /Showing 60,000 of 60,000 files/);
   assert.equal(await filter('All differences').getAttribute('aria-pressed'), 'true');
 });
+
+test('jump, copy and undo mark the right rows without moving the source', async () => {
+  await page.goto(origin + '/?motion');
+  await row('changed.txt').dblclick();
+  await page.getByText('needle', { exact: true }).first().waitFor();
+  await page.getByRole('grid').focus();
+  await page.keyboard.press('F8');
+  await page.locator('.overview [data-cue="jump"]').waitFor({ timeout: 2000 });
+  assert.equal(await page.locator('.code[data-cue="jump"]').count(), 2);
+  await page.keyboard.press('Alt+ArrowRight');
+  const received = page.locator('.code[data-side="right"][data-cue="received"]');
+  await received.waitFor({ timeout: 2000 });
+  assert.equal(await received.innerText(), 'different');
+  assert.equal(await page.locator('[data-transfer="right"]').count(), 1);
+  assert.equal(await page.locator('.code[data-side="left"][data-cue]').count(), 0);
+  await page.keyboard.press('Control+z');
+  const restored = page.locator('.code[data-side="right"][data-cue="undo"]');
+  await restored.waitFor({ timeout: 2000 });
+  assert.equal(await restored.innerText(), 'needle');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.keyboard.press('Control+y');
+  await received.waitFor({ timeout: 2000 });
+  assert.equal(await received.evaluate(el => getComputedStyle(el).animationName), 'none');
+  await received.waitFor({ state: 'detached', timeout: 2500 });
+});
+
+test('folder feedback requires a successful copy and matching refreshed node', async () => {
+  for (const fail of [true, false]) {
+    await page.goto(origin + (fail ? '/?copy-error' : '/'));
+    await row('left-only.txt').click();
+    await page.getByRole('button', { name: 'Copy left → right' }).click();
+    await waitForCount('copy_entries', 1);
+    const verified = row('left-only.txt').locator('[data-side="right"][data-cue="verified"]');
+    if (fail) {
+      await page.getByText('Permission denied', { exact: false }).first().waitFor({ timeout: 2000 });
+      assert.equal(await verified.count(), 0);
+    } else await verified.waitFor({ timeout: 2000 });
+  }
+});

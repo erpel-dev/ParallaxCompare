@@ -176,9 +176,10 @@ impl MergeDoc {
         }
     }
 
-    pub fn resolve(&mut self, block: u32, choice: Choice) {
+    pub fn resolve(&mut self, block: u32, choice: Choice) -> bool {
         let line = self.session.resolve(block as usize, choice);
         self.edited(line);
+        line.is_some()
     }
 
     pub fn undo(&mut self, redo: bool) -> bool {

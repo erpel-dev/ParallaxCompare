@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Feedback } from "./feedback.svelte";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { ask } from "./confirm.svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -27,6 +28,14 @@
   let error = $state("");
   let loading = $state(true);
   let destroyed = false;
+  const feedback = new Feedback<{ block: number; choice: Choice }>();
+
+  function chosen(block: number, column: number) {
+    const cue = feedback.value;
+    if (!cue || block !== cue.block) return;
+    const both = cue.choice === "localRemote" || cue.choice === "remoteLocal";
+    if (both ? column !== 1 : cue.choice === ["local", "base", "remote"][column]) return "choice";
+  }
 
   const inputs = new RowPane<InputRowView>((start, count) => (info ? api.mergeInputRows(info.id, start, count) : Promise.resolve([])));
   const results = new RowPane<ResultRowView>((start, count) => (info ? api.mergeResultRows(info.id, start, count) : Promise.resolve([])));
@@ -94,6 +103,7 @@
   });
 
   function apply(next: MergeInfo, first = false) {
+    feedback.show(null);
     info = next;
     if (first) inputs.reset(next.inputRows);
     results.reset(next.resultRows);
@@ -123,6 +133,9 @@
     const id = info.id;
     current = block;
     change(() => api.mergeResolve(id, block, choice)).then((i) => {
+      if (i && i.conflicts.some((c) => c.block === block && c.choice === choice)) {
+        feedback.show({ block, choice });
+      }
       // On to the next open conflict, as F8 would.
       if (i && choice !== "auto" && choice !== "unresolved") {
         const next = i.conflicts.find((c) => c.choice === "unresolved" && c.block > block) ?? i.conflicts.find((c) => c.choice === "unresolved");
@@ -872,7 +885,7 @@
             {#if row}
               <div class="irow" class:current={row.i === current}>
                 {#each [["l", row.l, 0], ["b", row.b, 1], ["r", row.r, 2]] as const as [side, line, column] (side)}
-                  <div class="cell {line ? inputTint(row, side) : 'fill'}">
+                  <div data-cue={chosen(row.i, column)} class="cell {line ? inputTint(row, side) : 'fill'}">
                     {#if line}
                       <span class="no">{line.n + 1}</span><span class="code" style:text-indent="{-hx[column]}px">{#if line.o}<button class="cut more" onclick={() => inspect(column, line.n)} title="{line.o.toLocaleString()} characters left out before this; click to see the whole line">…</button>{/if}{#each segments(line) as seg, si (si)}<span class:mark={seg.mark} style:color={seg.color}>{seg.text}</span>{/each}{#if line.x}<button class="cut more" onclick={() => inspect(column, line.n)} title="{line.x.toLocaleString()} more characters; click to see the whole line">…</button>{/if}</span>
                     {/if}
@@ -931,7 +944,7 @@
               <div class="rrow loading"></div>
             {:else if !row.l}
               {@const narrowed = row.c === "syntax" && !!conflictOf.get(row.i)?.partial}
-              <div class="rrow header" class:open={row.c === "unresolved" || narrowed} class:current={row.i === current}>
+              <div data-cue={feedback.value?.block === row.i ? (row.c === "unresolved" ? "undo" : "received") : undefined} class="rrow header" class:open={row.c === "unresolved" || narrowed} class:current={row.i === current}>
                 <span class="title">Conflict {conflictNo.get(row.i)} of {info.stats.conflicts}</span>
                 {#if narrowed}
                   <span class="state" title="Edit the rest by hand, or take a side: that replaces the whole conflict, also what was merged by syntax">narrowed by syntax · a side replaces the whole conflict:</span>
@@ -958,7 +971,7 @@
             {:else}
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div class="rrow {resultTint(row)}" class:current={row.i === current && row.k === "conflict"} onclick={() => openEditor(row)}>
+              <div data-cue={feedback.value?.block === row.i ? (row.c === "unresolved" ? "undo" : "received") : undefined} class="rrow {resultTint(row)}" class:current={row.i === current && row.k === "conflict"} onclick={() => openEditor(row)}>
                 <span class="no">{row.l.n + 1}</span>
                 {#if editing?.line === row.l.n}
                   {@render editor(row.l.n)}

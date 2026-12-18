@@ -483,6 +483,7 @@ export interface EditInfo {
   identical: boolean;
   lineEndings: [FileSide["lineEnding"], FileSide["lineEnding"]];
   focusRow: number | null;
+  copy: { side: "left" | "right"; first: number; before: number; after: number; undo: boolean } | null;
   caret: { row: number; line: number; col: number } | null;
   /** The size of each file as it was read or last saved. */
   sizes: [number, number];

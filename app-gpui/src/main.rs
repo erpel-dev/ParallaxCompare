@@ -7,6 +7,7 @@
 
 mod actions;
 mod conflicts_view;
+mod feedback;
 mod folder;
 mod input;
 mod menu;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Feedback } from "./feedback.svelte";
   import { onDestroy, onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { open } from "@tauri-apps/plugin-dialog";
@@ -101,6 +102,21 @@
   /** Where a line selection started (Shift+click, Shift+↑/↓); null for the current row alone. */
   let anchor = $state<number | null>(null);
   let section = $state(-1);
+  const feedback = new Feedback<
+    | { kind: "jump"; start: number; end: number; top: number }
+    | { kind: "copy"; row: number; change: NonNullable<EditInfo["copy"]> }
+  >();
+  const cue = $derived(feedback.value);
+
+  function highlight(index: number, side: SideName, line: number | undefined) {
+    if (!cue) return;
+    if (cue.kind === "jump") return index >= cue.start && index < cue.end ? "jump" : undefined;
+    const c = cue.change;
+    if (c.side !== side) return;
+    if (!c.after) return index === cue.row ? "boundary" : undefined;
+    if (line !== undefined && line >= c.first && line < c.first + c.after) return c.undo ? "undo" : "received";
+  }
+
 
   // Editing state.
   let dirty = $state<[boolean, boolean]>([false, false]);
@@ -593,6 +609,7 @@
   }
 
   async function load(keepPosition = false) {
+    feedback.show(null);
     menu = null;
     if (restoring?.view && !view) view = restoring.view as View;
     const run = ++loads;
@@ -630,7 +647,7 @@
         restoring = null;
         ensureLoaded();
       } else if (keepPosition && sameView && viewport) viewport.scrollTop = top;
-      else if (info.sections.length) goTo(0);
+      else if (info.sections.length) goTo(0, false);
       else {
         if (!sameView && viewport) viewport.scrollTop = 0;
         ensureLoaded();
@@ -733,10 +750,11 @@
     if (viewport) viewport.scrollTop = Math.max(0, v) / scale;
   }
 
-  function goTo(i: number) {
+  function goTo(i: number, animate = true) {
     if (!info || !viewport || !projectedSections.length) return;
     const target = projectedSections.find((s) => s.index >= i) ?? projectedSections[projectedSections.length - 1];
     section = target.index;
+    if (animate) feedback.show({ kind: "jump", start: target.source, end: info.sections[target.index].end, top: target.start });
     selected = target.source;
     scrollToV((target.start - 3) * ROW);
     revealMarkWanted = true;
@@ -888,6 +906,7 @@
     };
     anchor = null;
     dirty = e.dirty;
+    feedback.show(e.copy && e.focusRow !== null ? { kind: "copy", row: e.focusRow, change: e.copy } : null);
     problems = e.problems;
     canUndo = e.canUndo;
     canRedo = e.canRedo;
@@ -1873,6 +1892,8 @@
     if (!viewport || !displayTotal) return;
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const row = Math.floor(((e.clientY - rect.top) / rect.height) * displayTotal);
+    const source = projection.source(row);
+    feedback.show(source === null ? null : { kind: "jump", start: source, end: source + 1, top: row });
     scrollToV(row * ROW - viewHeight / 2);
     section = -1;
   }
@@ -2149,9 +2170,21 @@
     <ImagePanel image={info.image} />
   {:else}
   <div class="body">
+    {#if cue?.kind === "copy"}
+      {@const c = cue.change}
+      <div class="receipt" role="status">
+        {c.undo ? "Undo" : c.side === "left" ? "Right → Left" : "Left → Right"}
+        · {c.after || c.before} {(c.after || c.before) === 1 ? "line" : "lines"}
+        {!c.after ? "removed" : c.undo ? "restored" : "copied"} on the {c.side}
+        {dirty[c.side === "left" ? 0 : 1] ? " · Unsaved" : ""}
+      </div>
+    {/if}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div class="overview" onclick={overviewClick} title="Overview: click to jump">
       {#if info && displayTotal}
+        {#if cue?.kind === "jump"}
+          <i class="landing" data-cue="jump" style:top="{(cue.top / displayTotal) * 100}%"></i>
+        {/if}
         {#each sectionMarks as m, i (i)}
           <i style:top="{m.top * 100}%" style:height="max(2px, {m.height * 100}%)"></i>
         {/each}
@@ -2214,7 +2247,7 @@
               {#each [row?.l, row?.r] as line, side (side)}
                 {@const s = side as 0 | 1}
                 {#if side === 1}
-                  <div class="mid">
+                  <div class="mid" data-transfer={cue?.kind === "copy" && !cue.change.undo && cue.row === index ? cue.change.side : undefined}>
                     {#if sectionStarts.has(index) && (editable[0] || editable[1])}
                       {@const i = sectionStarts.get(index)!}
                       {#if editable[0]}<button class="arrow" onclick={(e) => { e.stopPropagation(); copySection(i, 0); }} title="Copy this difference to the left" aria-label="Copy this difference to the left">←</button>{/if}
@@ -2230,12 +2263,12 @@
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <div class="ln" class:can={canWrite && lineCommentable(pr!.data!, path, s === 0 ? "left" : "right", line.n + 1)} data-side={SIDE_NAMES[s]} onclick={() => (activeSide = s)}>{#if lineMarks[s].get(line.n)}{@const m = lineMarks[s].get(line.n)!}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span class="cmk {m.kind}" title={m.title} onclick={(e) => { if (m.thread !== null) { e.stopPropagation(); selected = index; threadsShown = true; } }}>{m.kind === "c" ? "💬" : m.kind === "f" ? "●" : "▲"}</span>{/if}{line.n + 1}</div>
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-                  <div class="code" data-side={SIDE_NAMES[s]} class:editable={editable[s]} class:sel={anchor !== null && s === activeSide && lineRange && index >= lineRange[0] && index < lineRange[1]} onclick={(e) => clickCode(e, s, index)}><span class="text" style:transform="translateX({-hscroll}px)">{#if line.o}<span class="cut lead" title="The start of the line is left out, so its first change shows">{line.o.toLocaleString()} characters …</span>{/if}{#each segments(line, hitsAt.get(index * 2 + s), currentHit) as seg, si (si)}<span class:mk={seg.mark} class:hit={seg.hit} class:now={seg.now} style:color={seg.now ? null : seg.color}>{seg.text}</span>{/each}</span>{#if line.nn}<span class="cut" title="The other file ends with a line break">no line break at end</span>{/if}{#if line.x}<span class="cut" title="The line is cut for display">… {line.x.toLocaleString()} more characters</span>{/if}</div>
+                  <div class="code" data-cue={highlight(index, SIDE_NAMES[s], line.n)} data-side={SIDE_NAMES[s]} class:editable={editable[s]} class:sel={anchor !== null && s === activeSide && lineRange && index >= lineRange[0] && index < lineRange[1]} onclick={(e) => clickCode(e, s, index)}><span class="text" style:transform="translateX({-hscroll}px)">{#if line.o}<span class="cut lead" title="The start of the line is left out, so its first change shows">{line.o.toLocaleString()} characters …</span>{/if}{#each segments(line, hitsAt.get(index * 2 + s), currentHit) as seg, si (si)}<span class:mk={seg.mark} class:hit={seg.hit} class:now={seg.now} style:color={seg.now ? null : seg.color}>{seg.text}</span>{/each}</span>{#if line.nn}<span class="cut" title="The other file ends with a line break">no line break at end</span>{/if}{#if line.x}<span class="cut" title="The line is cut for display">… {line.x.toLocaleString()} more characters</span>{/if}</div>
                 {:else if row}
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <div class="ln fill" data-side={SIDE_NAMES[s]} onclick={() => (activeSide = s)}></div>
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-                  <div class="code fill" data-side={SIDE_NAMES[s]} class:sel={anchor !== null && s === activeSide && lineRange && index >= lineRange[0] && index < lineRange[1]} onclick={(e) => clickCode(e, s, index)}></div>
+                  <div class="code fill" data-cue={highlight(index, SIDE_NAMES[s], undefined)} data-side={SIDE_NAMES[s]} class:sel={anchor !== null && s === activeSide && lineRange && index >= lineRange[0] && index < lineRange[1]} onclick={(e) => clickCode(e, s, index)}></div>
                 {:else}
                   <div class="ln"></div>
                   <div class="code"></div>
@@ -2394,7 +2427,20 @@
     color: var(--dim);
     margin-left: 6px;
   }
+  .receipt {
+    position: absolute;
+    bottom: 8px;
+    right: 22px;
+    z-index: 2;
+    pointer-events: none;
+    padding: 4px 10px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    font: 12px var(--ui);
+  }
   .body {
+    position: relative;
     flex: 1;
     display: flex;
     min-height: 0;
@@ -2415,6 +2461,7 @@
     opacity: 0.85;
     border-radius: 1px;
   }
+  .overview i.landing { height: 5px; background: var(--accent); z-index: 1; pointer-events: none; }
   .overview b {
     position: absolute;
     left: 0;
@@ -2511,6 +2558,7 @@
     tab-size: 4;
   }
   .mid {
+    position: relative;
     display: flex;
     justify-content: center;
     gap: 1px;

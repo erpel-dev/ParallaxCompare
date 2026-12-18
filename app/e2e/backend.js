@@ -90,7 +90,25 @@
     { k: "equal", l: line(0, "shared"), r: line(0, "shared") },
     { k: "changed", l: line(1, "different"), r: line(1, "needle") },
   ];
-  const fileSide = { exists: true, size: 14, binary: false, encoding: "UTF-8", lineEnding: "LF", bom: false, lines: 2, editable: false };
+  const original = structuredClone(fileRows[1]);
+  function editResult(undo, to = "right") {
+    const row = fileRows[1];
+    if (undo) Object.assign(row, original);
+    else {
+      row.k = "equal";
+      row[to === "left" ? "l" : "r"] = row[to === "left" ? "r" : "l"];
+    }
+    return {
+      rows: 2, sections: undo ? [{ start: 1, end: 2 }] : [],
+      rowRuns: fileRows.map((r, i) => ({ start: i, end: i + 1, kind: r.k })),
+      stats: { changed: +undo, added: 0, removed: 0, minor: 0 },
+      lines: [2, 2], dirty: [!undo && to === "left", !undo && to === "right"], exists: [true, true],
+      canUndo: !undo, canRedo: undo, identical: !undo, lineEndings: ["LF", "LF"], focusRow: 1,
+      copy: { side: to, first: 1, before: 1, after: 1, undo }, caret: null, sizes: [14, 14], problems: [null, null],
+    };
+  }
+  let copiedTo;
+  const fileSide = { exists: true, size: 14, binary: false, encoding: "UTF-8", lineEnding: "LF", bom: false, lines: 2, editable: scenario.has("motion") };
   const ecucRows = [{ k: "equal", l: line(0, "{}"), r: line(0, "{}") }];
   const pendingSearches = new Map();
   const listeners = new Map();
@@ -159,6 +177,18 @@
       return result;
     },
     refresh_paths: ({ paths }) => paths.map((p) => (find(p) ? entry(find(p)) : null)),
+    copy_rows: ({ to }) => editResult(false, copiedTo = to),
+    undo: () => editResult(true, copiedTo),
+    redo: () => editResult(false, copiedTo),
+    copy_entries: ({ paths }) => {
+      const error = scenario.has("copy-error") ? "Permission denied" : null;
+      const nodes = paths.map((p) => {
+        const node = find(p);
+        if (!error) Object.assign(node, { right: file(), status: "same" });
+        return entry(node);
+      });
+      return { nodes, error, notTrashed: [] };
+    },
     delete_entries: ({ paths, left }) => ({ nodes: paths.map((p) => remove(p, left)), error: null, notTrashed: [] }),
     open_file_diff: ({ view: requested }) => {
       const view = arxml ? requested ?? "arxmlStructure" : "text";
