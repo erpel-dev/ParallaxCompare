@@ -28,6 +28,22 @@ export function windowOffset(scrollTop: number, scale: number, first: number, ro
   return scrollTop + first * rowHeight - scrollTop * scale;
 }
 
+/**
+ * Where to put the window of rendered rows (`offset`, inside the spacer) and
+ * the rows inside it: row `i` goes at (i − `origin`) × row height.
+ *
+ * Content that fits keeps the window still and each row at its own place, so a
+ * row stays where it was painted while the view scrolls and only the rows that
+ * come into view are painted. Moving the window instead would move every row on
+ * screen at each row scrolled, and the engine would paint them all again.
+ * Scaled content moves the window with the scroll position, as rows at their
+ * own places would lie past the end of its shortened spacer.
+ */
+export function windowPlacement(scrollTop: number, scale: number, first: number, rowHeight: number): { offset: number; origin: number } {
+  if (scale <= 1) return { offset: 0, origin: 0 };
+  return { offset: windowOffset(scrollTop, scale, first, rowHeight), origin: first };
+}
+
 const wheelRest = new WeakMap<HTMLElement, number>();
 
 /**

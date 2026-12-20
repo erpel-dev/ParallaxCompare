@@ -1,5 +1,9 @@
+// The same as `toLocaleString()`, which sets up a new formatter on every call:
+// slow enough to show in the sizes of rows drawn while scrolling.
+const numbers = new Intl.NumberFormat();
+
 export function formatSize(bytes: number): string {
-  if (bytes < 10_000) return bytes.toLocaleString();
+  if (bytes < 10_000) return numbers.format(bytes);
   const units = ["KB", "MB", "GB", "TB"];
   let value = bytes / 1024;
   let unit = 0;

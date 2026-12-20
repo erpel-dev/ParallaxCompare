@@ -90,6 +90,9 @@
     { k: "equal", l: line(0, "shared"), r: line(0, "shared") },
     { k: "changed", l: line(1, "different"), r: line(1, "needle") },
   ];
+  if (scenario.has("highlight")) {
+    fileRows[1].r = { n: 1, t: "needle <b>&</b>", s: [[0, 3, 0x123456]], m: [[2, 5]] };
+  }
   const original = structuredClone(fileRows[1]);
   function editResult(undo, to = "right") {
     const row = fileRows[1];
