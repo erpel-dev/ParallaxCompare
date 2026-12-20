@@ -379,6 +379,43 @@ test('tree navigation uses display order from a row without a difference', async
   assert.equal(await row('b-later.txt').getAttribute('aria-selected'), 'true');
 });
 
+test('scrolling reuses highlighted tokens in overlapping text rows', async () => {
+  await page.evaluate(await readFile(new URL('./large-text.js', import.meta.url), 'utf8'));
+  await row('changed.txt').dblclick();
+  const grid = page.getByRole('grid');
+  const line = grid.getByRole('row').filter({ has: page.locator('.ln[data-side=left]', { hasText: /^31$/ }) });
+  const token = line.locator('.text span[style]').first();
+  const original = await token.elementHandle();
+  const top = await original.evaluate((el) => el.getBoundingClientRect().top);
+  await grid.evaluate((el) => { el.scrollTop = 700; });
+  // The new window has dropped the first line but still contains line 31.
+  await grid.locator('.ln[data-side=left]', { hasText: /^1$/ }).waitFor({ state: 'detached' });
+  assert.ok(await token.evaluate((el, before) => el === before, original));
+  assert.equal(await original.evaluate((el) => el.getBoundingClientRect().top), top - 700);
+});
+
+test('highlighted lines preserve literal text and change marks across searches', async () => {
+  await page.goto(origin + '/?highlight&motion');
+  await row('changed.txt').dblclick();
+  const cell = page.locator('.row.changed .code[data-side=right] .text');
+  const marked = cell.locator('.mk');
+  const color = () => marked.first().evaluate((el) => getComputedStyle(el).color);
+  assert.equal(await cell.textContent(), 'needle <b>&</b>');
+  assert.equal(await cell.locator('b').count(), 0);
+  assert.equal(await color(), 'rgb(18, 52, 86)');
+  await page.keyboard.press('Control+f');
+  await page.getByPlaceholder('Find in both files').fill('needle');
+  await cell.locator('.hit.now').first().waitFor();
+  assert.equal((await cell.locator('.hit.now').allTextContents()).join(''), 'needle');
+  assert.equal((await marked.allTextContents()).join(''), 'edl');
+  assert.notEqual(await color(), 'rgb(18, 52, 86)');
+  await page.keyboard.press('Escape');
+  assert.equal(await cell.locator('.hit').count(), 0);
+  assert.equal(await color(), 'rgb(18, 52, 86)');
+  await marked.first().click();
+  assert.equal(await page.locator('.code.editing input').inputValue(), 'needle <b>&</b>');
+});
+
 test('a superseded find-side search leaves the row filter and selection in place', async () => {
   await row('changed.txt').dblclick();
   await page.getByText('needle', { exact: true }).first().waitFor();

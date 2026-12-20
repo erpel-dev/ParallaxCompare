@@ -441,6 +441,30 @@
     return map;
   });
   const currentHit = $derived(hitIndex >= 0 ? hits[hitIndex] : undefined);
+  // A line changes as a unit. One attachment per line avoids a keyed block and
+  // reactive bindings for every token. File contents always go into text nodes.
+  function renderLine(el: HTMLElement, line: LineView, matches: Hit[] | undefined, current: Hit | undefined) {
+    if (!line.s.length && !line.m.length && !matches) {
+      el.textContent = line.t;
+      return;
+    }
+    const content = document.createDocumentFragment();
+    for (const seg of segments(line, matches, current)) {
+      if (!seg.color && !seg.mark && !seg.hit) {
+        content.append(seg.text);
+        continue;
+      }
+      const span = document.createElement("span");
+      if (seg.mark) span.classList.add("mk");
+      if (seg.hit) span.classList.add("hit");
+      if (seg.now) span.classList.add("now");
+      else if (seg.color) span.style.color = seg.color;
+      span.textContent = seg.text;
+      content.append(span);
+    }
+    el.replaceChildren(content);
+  }
+
   /** Rows with matches for the overview, at most one mark per pixel or so. */
   const hitMarks = $derived.by(() => {
     if (!displayTotal) return [];
@@ -460,34 +484,28 @@
   const origin = $derived(placement.origin);
   /** A row or fold bar to draw, at display row `pos`. */
   type VisibleItem = { index: number; pos: number; row: RowView | undefined; fold: Fold | null };
-  // The items of the last window by key. A row whose content is unchanged keeps
-  // its item object, so Svelte leaves it alone when the window moves: a new
-  // object would update every binding of every row on screen at each line scrolled.
-  let lastItems = new Map<number, VisibleItem>();
+  // The window is contiguous, so we can reuse unchanged items by display
+  // position. Stable identities keep Svelte from updating every row on scroll.
+  let lastItems: VisibleItem[] = [];
   const visible = $derived.by(() => {
     void cacheVersion;
-    const previous = lastItems;
-    const next = new Map<number, VisibleItem>();
+    const previousStart = lastItems[0]?.pos ?? 0;
     const out: VisibleItem[] = [];
-    for (let i = first; i < last; i++) {
-      const index = projection.source(i);
-      let item: VisibleItem | undefined;
+    for (let pos = first; pos < last; pos++) {
+      const previous = lastItems[pos - previousStart];
+      const index = projection.source(pos);
       if (index !== null) {
         const row = cache.get(index);
-        item = previous.get(index);
-        if (!item || item.row !== row || item.pos !== i) item = { index, pos: i, row, fold: null };
+        out.push(previous?.index === index && previous.row === row ? previous : { index, pos, row, fold: null });
       } else {
-        const fold = projection.fold(i);
+        const fold = projection.fold(pos);
         if (!fold) continue;
         // Fold bars get keys below the rows': -1 - start.
         const key = -1 - fold.start;
-        item = previous.get(key);
-        if (!item || item.fold?.end !== fold.end || item.pos !== i) item = { index: key, pos: i, row: undefined, fold };
+        out.push(previous?.index === key && previous.fold?.end === fold.end ? previous : { index: key, pos, row: undefined, fold });
       }
-      next.set(item.index, item);
-      out.push(item);
     }
-    lastItems = next;
+    lastItems = out;
     return out;
   });
   const selectedRow = $derived.by(() => {
@@ -2288,10 +2306,12 @@
                 {#if editing && editing.row === index && editing.side === s}
                   {@render lineEditor(index, s, !line, line ? String(line.n + 1) : "+")}
                 {:else if line}
+                  {@const matches = hitsAt.get(index * 2 + s)}
+                  {@const activeHit = currentHit?.row === index && currentHit.side === s ? currentHit : undefined}
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <div class="ln" class:can={canWrite && lineCommentable(pr!.data!, path, s === 0 ? "left" : "right", line.n + 1)} data-side={SIDE_NAMES[s]} onclick={() => (activeSide = s)}>{#if lineMarks[s].get(line.n)}{@const m = lineMarks[s].get(line.n)!}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span class="cmk {m.kind}" title={m.title} onclick={(e) => { if (m.thread !== null) { e.stopPropagation(); selected = index; threadsShown = true; } }}>{m.kind === "c" ? "💬" : m.kind === "f" ? "●" : "▲"}</span>{/if}{line.n + 1}</div>
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-                  <div class="code" data-cue={highlight(index, SIDE_NAMES[s], line.n)} data-side={SIDE_NAMES[s]} class:editable={editable[s]} class:sel={anchor !== null && s === activeSide && lineRange && index >= lineRange[0] && index < lineRange[1]} onclick={(e) => clickCode(e, s, index)}><span class="text" style:transform={hscroll ? `translateX(${-hscroll}px)` : null}>{#if line.o}<span class="cut lead" title="The start of the line is left out, so its first change shows">{line.o.toLocaleString()} characters …</span>{/if}{#each segments(line, hitsAt.get(index * 2 + s), currentHit) as seg, si (si)}<span class:mk={seg.mark} class:hit={seg.hit} class:now={seg.now} style:color={seg.now ? null : seg.color}>{seg.text}</span>{/each}</span>{#if line.nn}<span class="cut" title="The other file ends with a line break">no line break at end</span>{/if}{#if line.x}<span class="cut" title="The line is cut for display">… {line.x.toLocaleString()} more characters</span>{/if}</div>
+                  <div class="code" data-cue={highlight(index, SIDE_NAMES[s], line.n)} data-side={SIDE_NAMES[s]} class:editable={editable[s]} class:sel={anchor !== null && s === activeSide && lineRange && index >= lineRange[0] && index < lineRange[1]} onclick={(e) => clickCode(e, s, index)}><span class="text" style:transform={hscroll ? `translateX(${-hscroll}px)` : null}>{#if line.o}<span class="cut lead" title="The start of the line is left out, so its first change shows">{line.o.toLocaleString()} characters …</span>{/if}<span {@attach (el) => renderLine(el, line, matches, activeHit)}></span></span>{#if line.nn}<span class="cut" title="The other file ends with a line break">no line break at end</span>{/if}{#if line.x}<span class="cut" title="The line is cut for display">… {line.x.toLocaleString()} more characters</span>{/if}</div>
                 {:else if row}
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <div class="ln fill" data-side={SIDE_NAMES[s]} onclick={() => (activeSide = s)}></div>
@@ -2520,6 +2540,7 @@
   }
   .row {
     display: grid;
+    grid-template-rows: 100%;
     grid-template-columns: 48px minmax(0, 1fr) 36px 48px minmax(0, 1fr);
     height: 19px;
     white-space: pre;
@@ -2566,7 +2587,7 @@
     box-shadow: inset -2px 0 0 color-mix(in srgb, var(--accent) 55%, transparent);
   }
   .code {
-    overflow: hidden;
+    overflow: clip;
     padding-left: 6px;
   }
   .code.sel {
@@ -2645,15 +2666,15 @@
   .removed .fill {
     background: var(--filler);
   }
-  .mk {
+  .mk, .text :global(.mk) {
     background: var(--mark);
     border-radius: 2px;
   }
-  .hit {
+  .text :global(.hit) {
     background: var(--hit);
     border-radius: 2px;
   }
-  .hit.now {
+  .text :global(.hit.now) {
     background: var(--hit-cur);
     color: var(--hit-cur-text);
     outline: 1px solid var(--hit-cur);

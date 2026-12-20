@@ -1700,11 +1700,12 @@
     {/if}
     <div class="spacer" style:height="{spacerHeight(rows.length * ROW)}px">
       <div class="window" style:transform="translateY({windowTop}px)">
-        {#each rows.slice(first, last) as row (row.path)}
+        {#each rows.slice(first, last) as row, offset (row.path)}
+          {@const pos = first + offset - origin}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <div
             class="row {row.node.status}"
-            style:top="{(indexOfPath(row.path) - origin) * ROW}px"
+            style:top="{pos * ROW}px"
             class:sel={selection.has(row.path)}
             class:focus={row.path === selected}
             role="treeitem"
@@ -1962,6 +1963,7 @@
   }
   .side {
     display: grid;
+    grid-template-rows: 100%;
     grid-template-columns: 1fr 78px 124px;
     gap: 6px;
     padding: 0 8px;
@@ -1992,6 +1994,7 @@
   }
   .row {
     display: grid;
+    grid-template-rows: 100%;
     grid-template-columns: 1fr var(--mid) 1fr;
     height: 22px;
     cursor: default;
