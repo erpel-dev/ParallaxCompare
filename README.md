@@ -377,6 +377,7 @@ cd app
 npm ci
 npm run tauri dev                # desktop app with hot reload
 npm run tauri build              # installers: MSI/NSIS on Windows, deb/rpm/AppImage on Linux
+npm run build && npm run bench   # scroll benchmark of the folder and text views in Chromium (-- 4: CPU 4× slower)
 ```
 
 ### GPUI prototype

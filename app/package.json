@@ -10,7 +10,8 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "tauri": "tauri",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
-    "e2e": "node --experimental-strip-types --test e2e/*.test.ts"
+    "e2e": "node --experimental-strip-types --test e2e/*.test.ts",
+    "bench": "node --experimental-strip-types e2e/scroll.bench.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "~2.11.1",

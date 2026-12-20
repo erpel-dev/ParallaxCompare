@@ -16,7 +16,7 @@
   import type { FolderViewState } from "./viewState";
   import { loadVersions } from "./versions";
   import PathBar, { type SideEdit } from "./PathBar.svelte";
-  import { scaledWheel, scrollScale, spacerHeight, windowOffset } from "./vscroll";
+  import { scaledWheel, scrollScale, spacerHeight, windowPlacement } from "./vscroll";
   import { formatSize, formatTime, shown } from "./format";
   import PrBar from "./PrBar.svelte";
   import ThreadPanel from "./ThreadPanel.svelte";
@@ -555,6 +555,23 @@
   const vTop = $derived(scrollTop * scale);
   const first = $derived(Math.max(0, Math.floor(vTop / ROW) - 10));
   const last = $derived(Math.min(rows.length, first + Math.ceil(viewHeight / ROW) + 20));
+  // A wheel listener makes the engine wait for this page's script before every
+  // wheel scroll, which shows as lag whenever the script is busy. Only scaled
+  // content needs one, to scroll as many rows per notch as elsewhere.
+  $effect(() => {
+    const el = viewport;
+    const s = scale;
+    if (!el || s <= 1) return;
+    const onWheel = (e: WheelEvent) => {
+      if (scaledWheel(el, s, e, ROW)) e.preventDefault();
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  });
+  const placement = $derived(windowPlacement(scrollTop, scale, first, ROW));
+  // Numbers, so that the rows' places update only when they change.
+  const windowTop = $derived(placement.offset);
+  const origin = $derived(placement.origin);
   const selectedIndex = $derived(selected === null ? -1 : indexOfPath(selected));
   const selectedRow = $derived(selectedIndex >= 0 ? rows[selectedIndex] : null);
   /** With two rows selected: the entries "Compare these" compares. */
@@ -1674,7 +1691,6 @@
     bind:this={viewport}
     bind:clientHeight={viewHeight}
     onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
-    onwheel={(e) => viewport && scaledWheel(viewport, scale, e, ROW) && e.preventDefault()}
     onkeydown={onKey}
     tabindex="0"
     role="tree"
@@ -1683,11 +1699,12 @@
       <div class="empty">{result.root.status === "error" ? (result.root.message ?? "The compared root could not be read. Retry the comparison.") : filter !== "all" ? "Nothing matches the current filter." : result.root.status === "same" ? "Both sides are identical." : "No files to compare."}</div>
     {/if}
     <div class="spacer" style:height="{spacerHeight(rows.length * ROW)}px">
-      <div class="window" style:transform="translateY({windowOffset(scrollTop, scale, first, ROW)}px)">
+      <div class="window" style:transform="translateY({windowTop}px)">
         {#each rows.slice(first, last) as row (row.path)}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <div
             class="row {row.node.status}"
+            style:top="{(indexOfPath(row.path) - origin) * ROW}px"
             class:sel={selection.has(row.path)}
             class:focus={row.path === selected}
             role="treeitem"
@@ -1979,6 +1996,12 @@
     height: 22px;
     cursor: default;
     white-space: nowrap;
+  }
+  /* Each row at its own place: see windowPlacement in vscroll.ts. */
+  .window > .row {
+    position: absolute;
+    left: 0;
+    right: 0;
   }
   .row.sel {
     background: var(--sel);

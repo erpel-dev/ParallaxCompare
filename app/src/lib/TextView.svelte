@@ -37,7 +37,7 @@
   import Dropdown from "./Dropdown.svelte";
   import Nav, { type NavActions } from "./Nav.svelte";
   import PathBar, { type SideEdit } from "./PathBar.svelte";
-  import { scaledWheel, scrollScale, spacerHeight, windowOffset } from "./vscroll";
+  import { scaledWheel, scrollScale, spacerHeight, windowPlacement } from "./vscroll";
   import { formatSize } from "./format";
   import type { TextViewState } from "./viewState";
   import VersionStrip from "./VersionStrip.svelte";
@@ -454,18 +454,40 @@
   const vTop = $derived(scrollTop * scale);
   const first = $derived(Math.max(0, Math.floor(vTop / ROW) - 20));
   const last = $derived(Math.min(displayTotal, first + Math.ceil(viewHeight / ROW) + 40));
+  const placement = $derived(windowPlacement(scrollTop, scale, first, ROW));
+  // Numbers, so that the rows' places update only when they change.
+  const windowTop = $derived(placement.offset);
+  const origin = $derived(placement.origin);
+  /** A row or fold bar to draw, at display row `pos`. */
+  type VisibleItem = { index: number; pos: number; row: RowView | undefined; fold: Fold | null };
+  // The items of the last window by key. A row whose content is unchanged keeps
+  // its item object, so Svelte leaves it alone when the window moves: a new
+  // object would update every binding of every row on screen at each line scrolled.
+  let lastItems = new Map<number, VisibleItem>();
   const visible = $derived.by(() => {
     void cacheVersion;
-    const out: { index: number; row: RowView | undefined; fold: Fold | null }[] = [];
+    const previous = lastItems;
+    const next = new Map<number, VisibleItem>();
+    const out: VisibleItem[] = [];
     for (let i = first; i < last; i++) {
       const index = projection.source(i);
-      if (index !== null) out.push({ index, row: cache.get(index), fold: null });
-      else {
+      let item: VisibleItem | undefined;
+      if (index !== null) {
+        const row = cache.get(index);
+        item = previous.get(index);
+        if (!item || item.row !== row || item.pos !== i) item = { index, pos: i, row, fold: null };
+      } else {
         const fold = projection.fold(i);
+        if (!fold) continue;
         // Fold bars get keys below the rows': -1 - start.
-        if (fold) out.push({ index: -1 - fold.start, row: undefined, fold });
+        const key = -1 - fold.start;
+        item = previous.get(key);
+        if (!item || item.fold?.end !== fold.end || item.pos !== i) item = { index: key, pos: i, row: undefined, fold };
       }
+      next.set(item.index, item);
+      out.push(item);
     }
+    lastItems = next;
     return out;
   });
   const selectedRow = $derived.by(() => {
@@ -2234,11 +2256,11 @@
         <div class="filter-empty">No rows match this filter. <button onclick={() => setRowFilter("all")}>Show all rows</button></div>
       {/if}
       <div class="spacer" style:height="{spacerHeight(displayTotal * ROW)}px">
-        <div class="window" style:transform="translateY({windowOffset(scrollTop, scale, first, ROW)}px)">
-          {#each visible as { index, row, fold } (index)}
+        <div class="window" style:transform="translateY({windowTop}px)">
+          {#each visible as { index, pos, row, fold } (index)}
             {#if fold}
               {@const hidden = fold.end - fold.start}
-              <div class="row foldbar" role="row">
+              <div class="row foldbar" role="row" style:top="{(pos - origin) * ROW}px">
                 <span class="dots">⋯</span>
                 <span>{hidden.toLocaleString()} {rowFilter === "diffs" ? (hidden === 1 ? "unchanged line" : "unchanged lines") : hidden === 1 ? "other line" : "other lines"}</span>
                 {#if hidden > 20}
@@ -2249,7 +2271,7 @@
               </div>
             {:else}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
-            <div class="row {row?.k ?? 'equal'}" class:loading={!row} class:cur={index === selected} role="row" tabindex="-1" oncontextmenu={(e) => rowContext(e, index)} onmousedown={(e) => e.shiftKey && e.preventDefault()} onclick={(e) => { if (e.shiftKey) showAllRows(); anchor = e.shiftKey && selected !== null ? (anchor ?? selected) : null; selected = index; keepFocus(); }}>
+            <div class="row {row?.k ?? 'equal'}" style:top="{(pos - origin) * ROW}px" class:loading={!row} class:cur={index === selected} role="row" tabindex="-1" oncontextmenu={(e) => rowContext(e, index)} onmousedown={(e) => e.shiftKey && e.preventDefault()} onclick={(e) => { if (e.shiftKey) showAllRows(); anchor = e.shiftKey && selected !== null ? (anchor ?? selected) : null; selected = index; keepFocus(); }}>
               {#each [row?.l, row?.r] as line, side (side)}
                 {@const s = side as 0 | 1}
                 {#if side === 1}
@@ -2269,7 +2291,7 @@
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <div class="ln" class:can={canWrite && lineCommentable(pr!.data!, path, s === 0 ? "left" : "right", line.n + 1)} data-side={SIDE_NAMES[s]} onclick={() => (activeSide = s)}>{#if lineMarks[s].get(line.n)}{@const m = lineMarks[s].get(line.n)!}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span class="cmk {m.kind}" title={m.title} onclick={(e) => { if (m.thread !== null) { e.stopPropagation(); selected = index; threadsShown = true; } }}>{m.kind === "c" ? "💬" : m.kind === "f" ? "●" : "▲"}</span>{/if}{line.n + 1}</div>
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-                  <div class="code" data-cue={highlight(index, SIDE_NAMES[s], line.n)} data-side={SIDE_NAMES[s]} class:editable={editable[s]} class:sel={anchor !== null && s === activeSide && lineRange && index >= lineRange[0] && index < lineRange[1]} onclick={(e) => clickCode(e, s, index)}><span class="text" style:transform="translateX({-hscroll}px)">{#if line.o}<span class="cut lead" title="The start of the line is left out, so its first change shows">{line.o.toLocaleString()} characters …</span>{/if}{#each segments(line, hitsAt.get(index * 2 + s), currentHit) as seg, si (si)}<span class:mk={seg.mark} class:hit={seg.hit} class:now={seg.now} style:color={seg.now ? null : seg.color}>{seg.text}</span>{/each}</span>{#if line.nn}<span class="cut" title="The other file ends with a line break">no line break at end</span>{/if}{#if line.x}<span class="cut" title="The line is cut for display">… {line.x.toLocaleString()} more characters</span>{/if}</div>
+                  <div class="code" data-cue={highlight(index, SIDE_NAMES[s], line.n)} data-side={SIDE_NAMES[s]} class:editable={editable[s]} class:sel={anchor !== null && s === activeSide && lineRange && index >= lineRange[0] && index < lineRange[1]} onclick={(e) => clickCode(e, s, index)}><span class="text" style:transform={hscroll ? `translateX(${-hscroll}px)` : null}>{#if line.o}<span class="cut lead" title="The start of the line is left out, so its first change shows">{line.o.toLocaleString()} characters …</span>{/if}{#each segments(line, hitsAt.get(index * 2 + s), currentHit) as seg, si (si)}<span class:mk={seg.mark} class:hit={seg.hit} class:now={seg.now} style:color={seg.now ? null : seg.color}>{seg.text}</span>{/each}</span>{#if line.nn}<span class="cut" title="The other file ends with a line break">no line break at end</span>{/if}{#if line.x}<span class="cut" title="The line is cut for display">… {line.x.toLocaleString()} more characters</span>{/if}</div>
                 {:else if row}
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <div class="ln fill" data-side={SIDE_NAMES[s]} onclick={() => (activeSide = s)}></div>
@@ -2501,6 +2523,12 @@
     grid-template-columns: 48px minmax(0, 1fr) 36px 48px minmax(0, 1fr);
     height: 19px;
     white-space: pre;
+  }
+  /* Each row at its own place: see windowPlacement in vscroll.ts. */
+  .window > .row {
+    position: absolute;
+    left: 0;
+    right: 0;
   }
   .empty-doc {
     color: var(--faint);
