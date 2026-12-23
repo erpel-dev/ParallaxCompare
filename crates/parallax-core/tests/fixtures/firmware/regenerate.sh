@@ -2,6 +2,9 @@
 # Two builds of a small Cortex-M program, with the files a build leaves: the image
 # (HEX, S-record), the ELF file and the linker map. In v2 two calibration values, a
 # start value and Can_MainFunction change and Can_BusOff is new, so code after it moves.
+# The edge cases: code at address 0, bytes without a symbol, two symbols of one name.
+# In edge/moved only the bytes without a symbol are elsewhere, in edge/changed only
+# the first `state` has another value.
 # Needs gcc-arm-none-eabi.
 set -e
 cd "$(dirname "$0")"
@@ -25,3 +28,17 @@ for v in v1 v2; do
         sed -i "s/@$name@/0x$address/" "$v/ecu.a2l"
     done
 done
+edge() { # name, address of .payload, value of the first state
+    mkdir -p "edge/$1" "$tmp/$1"
+    as="arm-none-eabi-as -mcpu=cortex-m4 -mthumb"
+    $as src/edge.s -o "$tmp/$1/edge.o"
+    $as --defsym VALUE="$3" src/state.s -o "$tmp/$1/one.o"
+    $as --defsym VALUE=7 src/state.s -o "$tmp/$1/two.o"
+    (cd "$tmp/$1" && arm-none-eabi-ld -z max-page-size=16 -Ttext=0 --section-start=.rodata=0x1000 \
+        --section-start=.payload="$2" -e entry edge.o one.o two.o -o ecu.elf)
+    cp "$tmp/$1/ecu.elf" "edge/$1/"
+    arm-none-eabi-objcopy -O ihex "$tmp/$1/ecu.elf" "edge/$1/ecu.hex"
+}
+edge base 0x2000 7
+edge moved 0x3000 7
+edge changed 0x2000 9

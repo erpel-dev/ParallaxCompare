@@ -758,6 +758,37 @@ pub fn views_for_source(
     views
 }
 
+/// The views two files share, and the name each is read by. Files compared directly
+/// (`rel` is empty) can have different formats (`ecu.hex` and `ecu.s19`), so each
+/// goes by its own name; where that finds nothing better than text, as for
+/// `x.json` and `x.json.bak`, both go by `name`. A `companion` selected for one
+/// side asks for the view that reads it on both.
+pub fn shared_views(
+    sources: [&crate::source::Source; 2],
+    rel: &str,
+    name: &str,
+    data: [&[u8]; 2],
+    companions: [Option<&str>; 2],
+) -> (Vec<View>, [String; 2]) {
+    let selected = companions[0].or(companions[1]);
+    let shared = |names: &[String; 2]| -> Vec<View> {
+        let [l, r] = [0, 1].map(|i| views_for_source(sources[i], rel, &names[i], data[i], selected));
+        l.into_iter().filter(|v| r.contains(v)).collect()
+    };
+    let given = [name.to_string(), name.to_string()];
+    let own = sources.map(|s| match rel.is_empty() && !s.root.is_empty() {
+        true => crate::vfs::split_parent(&s.root).1.to_string(),
+        false => name.to_string(),
+    });
+    if own != given {
+        let views = shared(&own);
+        if !matches!(views.first(), None | Some(View::Text | View::Hex)) {
+            return (views, own);
+        }
+    }
+    (shared(&given), given)
+}
+
 pub fn render_source(
     view: View,
     source: &crate::source::Source,

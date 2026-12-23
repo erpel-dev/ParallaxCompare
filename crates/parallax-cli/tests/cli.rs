@@ -430,6 +430,24 @@ fn firmware_images_are_compared_by_symbol() {
     assert_eq!((code, &json["view"]), (1, &"Firmware by symbol".into()));
     assert!(json["summary"].as_str().unwrap().contains("Can_BusOff"), "{}", json["summary"]);
     assert_eq!(parallax(&[&l, &r, "--symbols", &l]).0, 2);
+
+    // A file that is named is read, on either side and also for identical images.
+    for flag in ["--symbols", "--left-symbols", "--right-symbols"] {
+        assert_eq!(parallax(&[&l, &r, flag, "missing.elf"]).0, 2, "{flag}");
+        assert_eq!(parallax(&[&l, &l, flag, "missing.elf", "--json"]).0, 2, "{flag}");
+    }
+    assert_eq!(parallax(&[&l, &l, "--symbols", &v1]).0, 0);
+    assert_eq!(parallax(&[&l, &l, "--left-symbols", &v1, "--right-symbols", &fixture("v2/ecu.elf")]).0, 1);
+
+    // The two images can have different formats.
+    let (code, out) = parallax(&[&fixture("v1/ecu.hex"), &fixture("v2/ecu.s19")]);
+    assert_eq!(code, 1);
+    assert!(out.starts_with("Comparing as: Firmware by symbol\n") && out.contains("1 added: Can_BusOff"), "{out}");
+
+    // Bytes without a symbol that only moved are a difference.
+    let (code, out) = parallax(&[&fixture("edge/base/ecu.hex"), &fixture("edge/moved/ecu.hex")]);
+    assert_eq!(code, 1);
+    assert!(out.contains("+(start of .payload) │ 0x00003000"), "{out}");
     assert_eq!(parallax(&[&v1, &v2, "--symbols", &v1]).0, 2);
 
     // A map of a linker that is not known does not get in the way.

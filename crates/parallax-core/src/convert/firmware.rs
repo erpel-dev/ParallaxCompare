@@ -123,7 +123,9 @@ fn from_elf(data: &[u8]) -> Result<Build> {
     for s in file.sections().filter(|s| s.size() > 0) {
         let name = s.name().unwrap_or("?").to_string();
         let nobits = matches!(s.kind(), object::SectionKind::UninitializedData | object::SectionKind::UninitializedTls);
-        if s.address() > 0
+        // Debug sections are at address 0 without being loaded, code can be there too.
+        let object::SectionFlags::Elf { sh_flags, .. } = s.flags() else { continue };
+        if sh_flags.contains(object::elf::SHF_ALLOC)
             && !nobits
             && let Some(at) = load(s.address())
         {
@@ -258,10 +260,25 @@ fn open_build(source: &Source, rel: &str, selected: Option<&str>) -> Result<(Str
 struct Piece {
     name: String,
     what: Option<String>,
+    /// Bytes without a symbol at the start of a section.
+    section: bool,
     /// Where offsets count from, and the bytes from there on.
     start: u64,
     from: u64,
     to: u64,
+}
+
+/// Tells pieces of the same name apart, in the order of their addresses: static
+/// symbols of two files with one name, say. The first keeps its name.
+fn number<'a>(pieces: impl Iterator<Item = &'a mut Piece>) {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for p in pieces {
+        let n = seen.entry(p.name.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            let _ = write!(p.name, " #{n}");
+        }
+    }
 }
 
 /// Divides the image among the symbols. Returns the pieces of symbols and those without one.
@@ -295,6 +312,7 @@ fn divide(image: &[Segment], build: &Build) -> (Vec<Piece>, Vec<Piece>) {
         pieces.push(Piece {
             name: s.name.clone(),
             what: Some(s.what.clone()),
+            section: false,
             start: s.address,
             from: s.address.max(end),
             to,
@@ -310,6 +328,9 @@ fn divide(image: &[Segment], build: &Build) -> (Vec<Piece>, Vec<Piece>) {
         }
     }
 
+    let shown = |p: &Piece| image.iter().any(|s| s.start < p.to && p.from < s.end());
+    number(pieces.iter_mut().filter(|p| shown(p)));
+
     let mut unnamed = Vec::new();
     let mut gap = |from: u64, to: u64, before: Option<&Piece>| {
         // Up to the next section: what follows belongs to that one.
@@ -321,7 +342,8 @@ fn divide(image: &[Segment], build: &Build) -> (Vec<Piece>, Vec<Piece>) {
                 (None, Some(p)) => format!("(after {})", p.name),
                 (None, None) => format!("(0x{from:08X})"),
             };
-            unnamed.push(Piece { name, what: None, start: from, from, to: next });
+            let section = build.sections.contains_key(&from);
+            unnamed.push(Piece { name, what: None, section, start: from, from, to: next });
             from = next;
         }
     };
@@ -349,7 +371,8 @@ fn divide(image: &[Segment], build: &Build) -> (Vec<Piece>, Vec<Piece>) {
             }
         }
     }
-    pieces.retain(|p| image.iter().any(|s| s.start < p.to && p.from < s.end()));
+    pieces.retain(shown);
+    number(unnamed.iter_mut());
     (pieces, unnamed)
 }
 
@@ -472,7 +495,8 @@ fn render(image: &[Segment], notes: &[String], file: &str, build: &Build) -> Res
         rows(&mut out, image, p);
     }
     let _ = writeln!(out, "\n{ADDRESSES} ===");
-    for p in &pieces {
+    // What follows a symbol, or is named by its address, has its place already.
+    for p in pieces.iter().chain(unnamed.iter().filter(|p| p.section)) {
         let _ = writeln!(out, "{}{BAR}0x{:08X}", p.name, p.from);
     }
     Ok(out)
@@ -489,18 +513,25 @@ struct Shown<'a> {
     address: &'a str,
 }
 
-fn read_view(view: &str) -> BTreeMap<&str, Shown<'_>> {
+/// The symbols of a view, and the lines about bytes without one.
+fn read_view(view: &str) -> (BTreeMap<&str, Shown<'_>>, Vec<&str>) {
     let mut out: BTreeMap<&str, Shown> = BTreeMap::new();
+    let mut unnamed = Vec::new();
     let (mut symbols, mut addresses) = (false, false);
+    let mut heading = false;
     let mut current = None;
     for line in view.lines() {
         if line.starts_with("=== ") {
             symbols = line == "=== Symbols ===";
             addresses = line.starts_with(ADDRESSES);
+            heading = true;
             current = None;
         } else if let Some((key, rest)) = line.split_once(BAR) {
             if addresses {
-                out.entry(key).or_default().address = rest;
+                match out.get_mut(key) {
+                    Some(shown) => shown.address = rest,
+                    None => unnamed.push(line),
+                }
             } else if symbols {
                 match current.filter(|_| line.starts_with(' ')) {
                     None => {
@@ -516,17 +547,19 @@ fn read_view(view: &str) -> BTreeMap<&str, Shown<'_>> {
                         shown.rows.insert(offset, cells.split_whitespace().collect());
                     }
                 }
+            } else if heading {
+                unnamed.push(line);
             }
         }
     }
-    out
+    (out, unnamed)
 }
 
 /// What differs between two images, from their views: `2 symbols changed: kRate
 /// (2 bytes), Can_Init (64 → 68 bytes); 1 added: Can_Stop; 40 moved only`.
 pub fn changes(left: &str, right: &str) -> String {
     const NAMED: usize = 6;
-    let (l, r) = (read_view(left), read_view(right));
+    let ((l, l_unnamed), (r, r_unnamed)) = (read_view(left), read_view(right));
     let (mut changed, mut added, mut removed, mut moved) = (Vec::new(), Vec::new(), Vec::new(), 0);
     for (name, a) in &l {
         let Some(b) = r.get(name) else {
@@ -578,10 +611,14 @@ pub fn changes(left: &str, right: &str) -> String {
     if moved > 0 {
         parts.push(format!("{moved} moved without a change"));
     }
+    if l_unnamed != r_unnamed {
+        parts.push("bytes without a symbol differ".into());
+    }
     if parts.is_empty() {
         return "No symbol changed or moved.".into();
     }
-    format!("{}.", parts.join("; "))
+    let text = parts.join("; ");
+    format!("{}{}.", text[..1].to_uppercase(), &text[1..])
 }
 
 #[cfg(test)]
@@ -724,6 +761,38 @@ mod tests {
         assert_eq!(kind_of("  Engine_Version+0000"), RowKind::Equal);
         assert_eq!(kind_of("Engine_Version │ 0x"), RowKind::Changed);
         assert_eq!(kind_of("  Can_Config+0000"), RowKind::Changed);
+    }
+
+    /// [code at 0, `.payload` moved, the first of two `state` changed]
+    const EDGE: [(&[u8], &[u8]); 3] = [
+        (fixture!("edge/base/ecu.hex"), fixture!("edge/base/ecu.elf")),
+        (fixture!("edge/moved/ecu.hex"), fixture!("edge/moved/ecu.elf")),
+        (fixture!("edge/changed/ecu.hex"), fixture!("edge/changed/ecu.elf")),
+    ];
+
+    #[test]
+    fn sections_at_address_zero_have_symbols() {
+        let text = view(EDGE[0].0, "ecu.elf", EDGE[0].1);
+        assert!(text.contains("entry │ function in .text, 4 bytes\n  entry+0000 │ 00 BF 70 47 │"), "{text}");
+        assert!(text.contains("\nentry │ 0x00000000\n"), "{text}");
+    }
+
+    #[test]
+    fn bytes_without_a_symbol_that_move_are_a_difference() {
+        let [l, r] = [EDGE[0], EDGE[1]].map(|(image, elf)| view(image, "ecu.elf", elf));
+        assert!(l.contains("  (start of .payload)+0000 │ 01 02 03 04 │"), "{l}");
+        let (l_lines, r_lines): (Vec<_>, Vec<_>) = l.lines().zip(r.lines()).filter(|(a, b)| a != b).unzip();
+        assert_eq!(l_lines, ["(start of .payload) │ 0x00002000"]);
+        assert_eq!(r_lines, ["(start of .payload) │ 0x00003000"]);
+        assert_eq!(changes(&l, &r), "Bytes without a symbol differ.");
+    }
+
+    #[test]
+    fn symbols_of_one_name_stay_apart() {
+        let [l, r] = [EDGE[0], EDGE[2]].map(|(image, elf)| view(image, "ecu.elf", elf));
+        assert!(l.contains("\nstate (driver.c) │ 0x00001000\nstate (driver.c) #2 │ 0x00001001\n"), "{l}");
+        assert_eq!(changes(&l, &r), "1 symbol changed: state (driver.c) (1 byte).");
+        assert_eq!(changes(&r, &l), "1 symbol changed: state (driver.c) (1 byte).");
     }
 
     #[test]

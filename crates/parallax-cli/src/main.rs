@@ -453,7 +453,7 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
     ];
     let companions = [schemas[0].or(symbols[0]), schemas[1].or(symbols[1])];
     if *left_data == *right_data
-        && schemas.iter().all(Option::is_none)
+        && companions.iter().all(Option::is_none)
         && !convert::flatbuffers::has_schema(left, "")
         && !convert::flatbuffers::has_schema(right, "")
     {
@@ -467,13 +467,8 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
     }
     // Documents, executables, firmware and images are compared through their content view.
     let name = left.root.rsplit('/').next().unwrap_or_default();
-    let mut view = if cli.raw {
-        View::Text
-    } else {
-        let l = convert::views_for_source(left, "", name, &left_data, companions[0]);
-        let r = convert::views_for_source(right, "", name, &right_data, companions[1]);
-        l.into_iter().find(|v| r.contains(v)).unwrap_or(View::Hex)
-    };
+    let (views, names) = convert::shared_views([left, right], "", name, [&left_data, &right_data], companions);
+    let mut view = if cli.raw { View::Text } else { views.first().copied().unwrap_or(View::Hex) };
     if view == View::Image {
         let d = convert::image_diff(name, Some(&left_data), Some(&right_data))?;
         let same = d.note.is_none() && d.different_pixels == 0;
@@ -511,14 +506,14 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
     let (a, b) = if view == View::Text {
         (text::decode(&left_data), text::decode(&right_data))
     } else {
-        let render = |view: View, source: &Source, data: &[u8], schema| {
-            convert::render_source(view, source, "", name, data, schema, cli.arxml())
+        let render = |view: View, side: usize, data: &[u8]| {
+            convert::render_source(view, [left, right][side], "", &names[side], data, companions[side], cli.arxml())
                 .with_context(|| format!("{} view", view.label()))
         };
         let both = |view| -> Result<_> {
             Ok((
-                text::decode(render(view, left, &left_data, companions[0])?.as_bytes()),
-                text::decode(render(view, right, &right_data, companions[1])?.as_bytes()),
+                text::decode(render(view, 0, &left_data)?.as_bytes()),
+                text::decode(render(view, 1, &right_data)?.as_bytes()),
             ))
         };
         match both(view) {

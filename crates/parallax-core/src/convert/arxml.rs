@@ -51,6 +51,8 @@ struct Node {
     attrs: BTreeMap<String, String>,
     content: Vec<Item>,
     preserve_space: bool,
+    /// Something in it was left out.
+    stripped: bool,
     namespaces: Arc<BTreeMap<String, Arc<str>>>,
     namespace: Arc<str>,
 }
@@ -76,7 +78,7 @@ impl Node {
         }
         // An element left with nothing but the line breaks around what was
         // dropped is empty, as if it had never held it.
-        if ignore.any()
+        if self.stripped
             && !self.preserve_space
             && self.content.iter().all(|c| matches!(c, Item::Text(t) if t.trim().is_empty()))
             && self.content.iter().any(|c| matches!(c, Item::Text(t) if t.contains('\n')))
@@ -87,6 +89,7 @@ impl Node {
     /// Adds a finished child element, unless it is ignored.
     fn adopt(&mut self, mut child: Node, ignore: ArxmlIgnore) {
         if ignore.admin_data && child.tag == "ADMIN-DATA" {
+            self.stripped = true;
             return;
         }
         child.strip(ignore);
@@ -377,7 +380,7 @@ pub fn render_ignoring(text: &str, ignore: ArxmlIgnore) -> Result<String, String
                     quick_xml::escape::unescape(&format!("&{name};")).map_err(|e| e.to_string())?.into_owned();
                 stack.last_mut().unwrap().text(decoded);
             }
-            Event::Comment(_) if ignore.comments => {}
+            Event::Comment(_) if ignore.comments => stack.last_mut().unwrap().stripped = true,
             Event::Comment(t) => stack.last_mut().unwrap().content.push(Item::Comment(t.to_string())),
             Event::PI(t) => stack.last_mut().unwrap().content.push(Item::Pi(t.as_ref().to_owned())),
             Event::DocType(_) => return Err("ARXML: document type declarations are unsupported".into()),
@@ -543,6 +546,12 @@ mod tests {
         let admin = "<AUTOSAR><Y>\n  <ADMIN-DATA/>\n</Y></AUTOSAR>";
         let ignore = ignoring(|i| i.admin_data = true);
         assert_eq!(render_ignoring(empty, ignore).unwrap(), render_ignoring(admin, ignore).unwrap());
+        // A value of white space only is left alone where nothing was left out of it.
+        let (blank, none) = ("<AUTOSAR><VALUE>\n</VALUE></AUTOSAR>", "<AUTOSAR><VALUE/></AUTOSAR>");
+        let all = ArxmlIgnore { uuids: true, admin_data: true, comments: true, reference_order: true };
+        for ignore in cases.iter().map(|(ignore, _)| *ignore).chain([all]) {
+            assert_ne!(render_ignoring(blank, ignore).unwrap(), render_ignoring(none, ignore).unwrap(), "{ignore:?}");
+        }
         // Other attributes stay.
         let ignore = ignoring(|i| i.uuids = true);
         assert!(render_ignoring("<AUTOSAR><Y DEST=\"T\" UUID=\"u\"/></AUTOSAR>", ignore).unwrap().contains("DEST"));
