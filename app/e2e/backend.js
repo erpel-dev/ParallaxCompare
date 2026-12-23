@@ -13,6 +13,7 @@
   // on the left, an identical folder. odd/: names with a tab and a line break.
   const scenario = new URLSearchParams(location.search);
   const arxml = scenario.has("arxml");
+  const firmware = scenario.has("firmware");
   const manyPairs = scenario.has("many-pairs");
   const movedNames = manyPairs ? [...names(24, "a-same-"), ...names(24, "z-changed-")] : ["same\nname.txt", "changed-move.txt"];
   const orphan = (name, left) => ({ name, left: left ? file() : null, right: left ? null : file(), status: left ? "leftOnly" : "rightOnly" });
@@ -20,7 +21,7 @@
   const large = () => folder("", [
     folder("big", Array.from({ length: 60000 }, (_, i) => (i % 2 ? pair(`f${i}.txt`, "different") : orphan(`g${i}.txt`, true)))),
   ]);
-  const root = arxml ? folder("", [pair("metadata.arxml", "different")]) : scenario.has("large") ? large() : scenario.has("tree-order") ? folder("", [
+  const root = firmware ? folder("", [pair("ecu.hex", "different")]) : arxml ? folder("", [pair("metadata.arxml", "different")]) : scenario.has("large") ? large() : scenario.has("tree-order") ? folder("", [
     folder("z-folder", [pair("inside.txt", "different")]),
     pair("a-same.txt"),
     pair("b-later.txt", "different"),
@@ -229,10 +230,11 @@
     },
     delete_entries: ({ paths, left }) => ({ nodes: paths.map((p) => remove(p, left)), error: null, notTrashed: [] }),
     open_file_diff: ({ view: requested }) => {
-      const view = arxml ? requested ?? "arxmlStructure" : "text";
+      const view = arxml ? requested ?? "arxmlStructure" : firmware ? requested ?? "firmwareSymbols" : "text";
       const ecuc = view === "ecucValues";
       const views = [{ id: "text", label: "Text" }];
       if (arxml) views.unshift({ id: "arxmlStructure", label: "AUTOSAR structure" }, { id: "ecucValues", label: "ECUC values" });
+      if (firmware) views.unshift({ id: "firmwareSymbols", label: "Firmware by symbol" }, { id: "firmware", label: "Firmware address map" });
       return {
         id: ecuc ? 4 : 2,
         rows: ecuc ? ecucRows.length : fileRows.length,
@@ -246,10 +248,11 @@
         view,
         views,
         image: null,
-        note: null,
+        note: view === "firmwareSymbols" ? "1 symbol changed: K_IdleSpeed (1 byte)." : null,
         equalView: null,
       };
     },
+    "plugin:dialog|open": () => "/build/ecu.map",
     file_rows: ({ id, start, count }) => (id === 4 ? ecucRows : fileRows).slice(start, start + count),
     search_diff: ({ query, options: { side } }) => {
       const hits = query === "needle" && side !== "left" ? [{ row: 1, side: 1, start: 0, end: 6 }] : [];

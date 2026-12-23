@@ -34,6 +34,7 @@ pub struct DiffOptions {
     /// objects around them and their own name) instead of by their text, so
     /// members on the same level pair up by name: a renamed container is one
     /// block removed and one added, and a changed value is one changed line.
+    /// Rows with a `│` go by what is before it (firmware by symbol).
     /// Set by views whose text is such a tree (ECUC values), not by the user.
     #[serde(skip)]
     pub keyed: bool,
@@ -290,7 +291,9 @@ fn compact_tree_keys<'a>(doc: &'a TextDoc, paths: &mut TreePaths<'a>) -> Vec<[u8
                 paths.intern(parent, name, Member)
             }
         } else {
-            paths.intern(parent, t, Raw)
+            // `Can_Init+0010 │ 00 B5 …`: a row that names what it belongs to.
+            let name = t.split_once(crate::convert::firmware::BAR).map_or(t, |(name, _)| name);
+            paths.intern(parent, name, Raw)
         };
         let occurrence = seen.entry(id).or_default();
         *occurrence += 1;
@@ -335,7 +338,7 @@ pub fn tree_keys(doc: &TextDoc) -> Vec<String> {
                 _ => format!("{path}/{name}"),
             }
         } else {
-            format!("{path}/?{t}")
+            format!("{path}/?{}", t.split_once(crate::convert::firmware::BAR).map_or(t, |(name, _)| name))
         };
         let n = seen.entry(key.clone()).or_insert(0);
         *n += 1;

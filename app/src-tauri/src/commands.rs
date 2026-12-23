@@ -1203,6 +1203,7 @@ fn invisible_difference(left: &TextDoc, right: &TextDoc, l: &[u8], r: &[u8], min
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn open_file_diff(
     state: State<'_, AppState>,
     id: u64,
@@ -1210,7 +1211,8 @@ pub async fn open_file_diff(
     options: DiffOptions,
     syntax: Option<String>,
     view: Option<View>,
-    flatbuffer_schemas: Option<[Option<String>; 2]>,
+    companions: Option<[Option<String>; 2]>,
+    arxml: Option<convert::ArxmlIgnore>,
 ) -> CmdResult<FileDiffInfo> {
     check_paths(std::slice::from_ref(&path))?;
     let session = state.session(id)?;
@@ -1224,7 +1226,7 @@ pub async fn open_file_diff(
         } else {
             path.clone()
         };
-        let schemas = flatbuffer_schemas.unwrap_or_default();
+        let companions = companions.unwrap_or_default();
         let chosen = parallax_core::file_view::choose(
             [&session.left, &session.right],
             &path,
@@ -1232,7 +1234,8 @@ pub async fn open_file_diff(
             [left_data.as_deref(), right_data.as_deref()],
             left_info.binary || right_info.binary,
             view,
-            [schemas[0].as_deref(), schemas[1].as_deref()],
+            [companions[0].as_deref(), companions[1].as_deref()],
+            arxml.unwrap_or_default(),
         );
         let parallax_core::file_view::Chosen { view: chosen, views, mut note, equal_view, identical, unread, image, texts } =
             chosen;

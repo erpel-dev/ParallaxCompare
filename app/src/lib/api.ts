@@ -289,6 +289,18 @@ export interface CompareOptions {
   openArchives: boolean;
   /** Files with equal content but other permissions or modification times are different. */
   compareMetadata: boolean;
+  /** Details of ARXML files that do not count as differences. */
+  arxml: ArxmlIgnore;
+}
+
+export interface ArxmlIgnore {
+  /** UUID attributes, timestamps and checksums. */
+  uuids: boolean;
+  /** ADMIN-DATA elements: document revisions and vendor data. */
+  adminData: boolean;
+  comments: boolean;
+  /** Lists that hold only references are matched by target. */
+  referenceOrder: boolean;
 }
 
 export interface DiffOptions {
@@ -365,6 +377,7 @@ export type View =
   | "document"
   | "executable"
   | "firmware"
+  | "firmwareSymbols"
   | "prettyXml"
   | "arxmlStructure"
   | "prettyJson"
@@ -682,6 +695,8 @@ export interface RepoConflicts {
   files: { path: string; kind: ConflictKind; text: boolean; special: FileMode | null }[];
 }
 
+export const noArxmlIgnore = (): ArxmlIgnore => ({ uuids: false, adminData: false, comments: false, referenceOrder: false });
+
 export const defaultCompareOptions = (): CompareOptions => ({
   mode: "content",
   ignoreLineEndings: true,
@@ -691,6 +706,7 @@ export const defaultCompareOptions = (): CompareOptions => ({
   verifyChecksums: false,
   openArchives: false,
   compareMetadata: false,
+  arxml: noArxmlIgnore(),
 });
 
 export const defaultDiffOptions = (): DiffOptions => ({ whitespace: "exact", ignoreCase: false, histogram: false });
@@ -769,8 +785,8 @@ export const api = {
   /** `changed`: the changes themselves, which may lie inside folders whose entries are not loaded. */
   refreshPaths: (id: number, paths: string[], options: CompareOptions, changed: string[] = []) =>
     invoke<(Node | null)[]>("refresh_paths", { id, paths, options, changed }),
-  openFileDiff: (id: number, path: string, options: DiffOptions, syntax: string | null, view: View | null, flatbufferSchemas: [string | null, string | null] | null = null) =>
-    invoke<FileDiffInfo>("open_file_diff", { id, path, options, syntax, view, flatbufferSchemas }),
+  openFileDiff: (id: number, path: string, options: DiffOptions, syntax: string | null, view: View | null, companions: [string | null, string | null] | null = null, arxml: ArxmlIgnore | null = null) =>
+    invoke<FileDiffInfo>("open_file_diff", { id, path, options, syntax, view, companions, arxml }),
   fileRows: (id: number, start: number, count: number, theme: "dark" | "light", focus: Hit | null = null) =>
     invoke<RowView[]>("file_rows", { id, start, count, theme, focus }),
   searchDiff: (id: number, query: string, options: SearchOptions) =>

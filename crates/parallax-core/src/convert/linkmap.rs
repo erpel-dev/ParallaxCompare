@@ -71,6 +71,57 @@ pub fn memory_map(text: &str) -> Result<String> {
     Ok(map.render())
 }
 
+/// Something the map gives a place in the image: a symbol, or the part of an input
+/// section before its first symbol (static data and functions, which GNU maps name
+/// only through the section, with `-fdata-sections` and `-ffunction-sections`).
+pub struct Placed {
+    pub name: String,
+    /// Whether `name` is a symbol, not an input section.
+    pub symbol: bool,
+    /// The output section.
+    pub section: String,
+    /// The object file, without its folders.
+    pub object: String,
+    /// Where the bytes are in the image: the load address.
+    pub address: u64,
+    pub size: u64,
+}
+
+/// Everything with contents that a map places, in file order.
+pub fn placed(text: &str) -> Result<Vec<Placed>> {
+    let map = match detect(text.as_bytes()) {
+        Some(Flavor::Gnu) => parse_gnu(text),
+        Some(Flavor::Lld) => parse_lld(text),
+        None => return Err(Error::Unsupported("not a GNU ld or lld map file".into())),
+    };
+    let mut out = Vec::new();
+    // The first symbol address in each input.
+    let mut first: HashMap<usize, u64> = HashMap::new();
+    let entry = |input: &Input, name: &str, symbol: bool, address: u64, size: u64| {
+        let s = &map.sections[input.out];
+        (size > 0 && !is_nobits(s.name)).then(|| Placed {
+            name: name.to_string(),
+            symbol,
+            section: s.name.to_string(),
+            object: input.object.rsplit(['/', '\\']).next().unwrap_or(input.object).to_string(),
+            address: s.load.map_or(address, |l| l.wrapping_add(address.wrapping_sub(s.address))),
+            size,
+        })
+    };
+    for s in &map.symbols {
+        let Some(i) = s.input else { continue };
+        let input = &map.inputs[i];
+        let at = first.entry(i).or_insert(s.address);
+        *at = s.address.min(*at);
+        out.extend(entry(input, s.name, true, s.address, s.size.unwrap_or(0)));
+    }
+    for (i, input) in map.inputs.iter().enumerate() {
+        let head = first.get(&i).map_or(input.size, |a| a.saturating_sub(input.address).min(input.size));
+        out.extend(entry(input, input.name, false, input.address, head));
+    }
+    Ok(out)
+}
+
 struct Region<'a> {
     name: &'a str,
     origin: u64,
@@ -88,6 +139,8 @@ struct Section<'a> {
 struct Input<'a> {
     /// Index into the output sections.
     out: usize,
+    /// `.text.Can_Init`
+    name: &'a str,
     object: &'a str,
     address: u64,
     size: u64,
@@ -262,15 +315,15 @@ fn parse_gnu(text: &str) -> Map<'_> {
                         pending_input = Some(name);
                         continue;
                     }
-                    input = push_input(&mut map, o, &words[1..], line);
+                    input = push_input(&mut map, o, name, &words[1..], line);
                     continue;
                 }
-                if pending_input.take().is_some()
+                if let Some(name) = pending_input.take()
                     && words.len() >= 3
                     && hex(words[0]).is_some()
                     && hex(words[1]).is_some()
                 {
-                    input = push_input(&mut map, o, &words, line);
+                    input = push_input(&mut map, o, name, &words, line);
                     continue;
                 }
                 // `0x… name` (a symbol), `0x… name = expr` or `[!provide] PROVIDE (…)`.
@@ -288,12 +341,14 @@ fn parse_gnu(text: &str) -> Map<'_> {
 }
 
 /// The input section from `0x<address> 0x<size> <object>`.
-fn push_input<'a>(map: &mut Map<'a>, out: usize, words: &[&'a str], line: &'a str) -> Option<usize> {
+fn push_input<'a>(map: &mut Map<'a>, out: usize, name: &'a str, words: &[&'a str], line: &'a str) -> Option<usize> {
     let (address, size) = (hex(words.first()?)?, hex(words.get(1)?)?);
     // The object is the rest of the line: paths may contain spaces.
-    let at = line.find(words[1])? + words[1].len();
+    // The size is looked for after the address, whose digits can contain it.
+    let after = line.find(words[0])? + words[0].len();
+    let at = after + line[after..].find(words[1])? + words[1].len();
     let object = line[at..].trim();
-    map.inputs.push(Input { out, object, address, size });
+    map.inputs.push(Input { out, name, object, address, size });
     Some(map.inputs.len() - 1)
 }
 
@@ -359,8 +414,8 @@ fn parse_lld(text: &str) -> Map<'_> {
                 continue;
             }
             // `file.o:(.text.name)`, `lib.a(member.o):(.text)`, `<internal>:(.bss)`.
-            let object = item.rsplit_once(":(").map_or(item, |(o, _)| o);
-            map.inputs.push(Input { out: o, object, address, size });
+            let (object, name) = item.rsplit_once(":(").map_or((item, ""), |(o, n)| (o, n.trim_end_matches(')')));
+            map.inputs.push(Input { out: o, name, object, address, size });
             input = Some(map.inputs.len() - 1);
         } else {
             input = None;
@@ -569,5 +624,18 @@ mod tests {
         for end in (0..LLD_V1.len()).step_by(37) {
             let _ = memory_map(&LLD_V1[..end]);
         }
+    }
+
+    #[test]
+    fn objects_are_named_where_the_size_repeats_in_the_address() {
+        let map = "Linker script and memory map\n\n.data           0x20000000        0x4 load address 0x08000174\n .data.speed    0x20000000        0x2 engine.o\n                0x20000000                speed\n .data.init     0x20000002        0x2 my dir/engine.o\n";
+        assert!(memory_map(map).unwrap().contains("\nengine.o: 2 bytes (.data 2)"), "{}", memory_map(map).unwrap());
+        let placed = placed(map).unwrap();
+        let found: Vec<_> =
+            placed.iter().map(|p| (p.name.as_str(), p.symbol, p.object.as_str(), p.address, p.size)).collect();
+        assert_eq!(
+            found,
+            [("speed", true, "engine.o", 0x0800_0174, 2), (".data.init", false, "engine.o", 0x0800_0176, 2)]
+        );
     }
 }

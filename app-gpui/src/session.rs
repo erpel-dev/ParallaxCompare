@@ -311,6 +311,7 @@ pub fn open_file(
         left_info.binary || right_info.binary,
         requested,
         [None, None],
+        convert::ArxmlIgnore::default(),
     );
     let file_view::Chosen { view, views, mut note, equal_view, identical, unread, image, texts } = chosen;
     let [left_text, right_text] = texts;

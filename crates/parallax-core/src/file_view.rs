@@ -6,7 +6,7 @@
 //! Shared by the desktop app's `open_file_diff` command and the GPUI front end,
 //! so both open a file the same way.
 
-use crate::convert::{self, ImageDiff, View};
+use crate::convert::{self, ArxmlIgnore, ImageDiff, View};
 use crate::source::Source;
 
 /// Summary views of files larger than this read only headers (models, media):
@@ -34,7 +34,9 @@ pub struct Chosen {
 
 /// Chooses the view for the file at `path` (`name` picks views and grammars) with
 /// `data` on each side, `requested` if the user picked one. `binary` tells which
-/// fallback a failed view gets: hex for binary files, else text.
+/// fallback a failed view gets: hex for binary files, else text. `companions` are files
+/// selected for the views that need one: FlatBuffers schemas or firmware symbols.
+#[allow(clippy::too_many_arguments)]
 pub fn choose(
     sources: [&Source; 2],
     path: &str,
@@ -42,10 +44,11 @@ pub fn choose(
     data: [Option<&[u8]>; 2],
     binary: bool,
     requested: Option<View>,
-    schemas: [Option<&str>; 2],
+    companions: [Option<&str>; 2],
+    arxml: ArxmlIgnore,
 ) -> Chosen {
     let offered =
-        |side: usize| data[side].map(|d| convert::views_for_source(sources[side], path, name, d, schemas[side]));
+        |side: usize| data[side].map(|d| convert::views_for_source(sources[side], path, name, d, companions[side]));
     let views = match (offered(0), offered(1)) {
         (Some(l), Some(r)) => l.into_iter().filter(|v| r.contains(v)).collect::<Vec<_>>(),
         (Some(v), None) | (None, Some(v)) => v,
@@ -66,7 +69,7 @@ pub fn choose(
     let mut equal_view = None;
     let similar = match data {
         [Some(l), Some(r)] if !identical && (requested.is_none() || matches!(chosen, View::Text | View::Hex)) => {
-            convert::similar_view(name, l, r, &views)
+            convert::similar_view(name, l, r, &views, arxml)
         }
         _ => None,
     };
@@ -112,7 +115,8 @@ pub fn choose(
     let render = |view: View, side: usize| -> Option<Result<String, String>> {
         data[side].map(|d| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                convert::render_source(view, sources[side], path, name, d, schemas[side]).map_err(|e| e.to_string())
+                convert::render_source(view, sources[side], path, name, d, companions[side], arxml)
+                    .map_err(|e| e.to_string())
             }))
             .unwrap_or_else(|_| Err("the file could not be read (internal error)".into()))
         })
@@ -132,11 +136,15 @@ pub fn choose(
         // Either side failing falls back, whichever it is.
         let failed = [&left_text, &right_text].into_iter().flatten().find_map(|r| r.as_ref().err()).cloned();
         if let Some(e) = failed {
-            let fallback = if binary { View::Hex } else { View::Text };
+            let fallback = match chosen {
+                View::FirmwareSymbols => View::Firmware,
+                _ if binary => View::Hex,
+                _ => View::Text,
+            };
             note = Some(format!("{} is not available: {e}. Showing {}.", chosen.label(), fallback.label()));
             chosen = fallback;
             (left_text, right_text) =
-                if fallback == View::Hex { (render(fallback, 0), render(fallback, 1)) } else { (None, None) };
+                if fallback == View::Text { (None, None) } else { (render(fallback, 0), render(fallback, 1)) };
         }
     }
 
@@ -165,6 +173,16 @@ pub fn choose(
         }
     }
 
+    if chosen == View::FirmwareSymbols
+        && !identical
+        && let [Some(Ok(l)), Some(Ok(r))] = [&left_text, &right_text]
+    {
+        note = Some(convert::firmware::changes(l, r));
+    }
+    if chosen == View::ArxmlStructure && arxml.any() && note.is_none() && !identical {
+        note = Some(format!("Not shown, as set in Options: {}.", arxml.describe()));
+    }
+
     Chosen { view: chosen, views, note, equal_view, identical, unread, image, texts: [left_text, right_text] }
 }
 
@@ -188,15 +206,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (left, right) = (br#"{"a":1,"b":[1,2]}"#.as_slice(), b"{\n  \"a\": 1,\n  \"b\": [1, 2]\n}\n".as_slice());
         let (l, r) = pair(dir.path(), "x.json", left, right);
-        let chosen = choose([&l, &r], "x.json", "x.json", [Some(left), Some(right)], false, None, [None, None]);
+        let chosen = choose(
+            [&l, &r],
+            "x.json",
+            "x.json",
+            [Some(left), Some(right)],
+            false,
+            None,
+            [None, None],
+            ArxmlIgnore::default(),
+        );
         assert_ne!(chosen.view, View::Text);
         assert!(chosen.views.contains(&View::Text));
         assert!(chosen.note.as_deref().is_some_and(|n| n.starts_with("≈ Similar")), "{:?}", chosen.note);
         let [Some(Ok(a)), Some(Ok(b))] = &chosen.texts else { panic!("both sides rendered: {:?}", chosen.texts) };
         assert_eq!(a, b);
         // Asked for text, the files show as they are, and the equal view is offered.
-        let text =
-            choose([&l, &r], "x.json", "x.json", [Some(left), Some(right)], false, Some(View::Text), [None, None]);
+        let text = choose(
+            [&l, &r],
+            "x.json",
+            "x.json",
+            [Some(left), Some(right)],
+            false,
+            Some(View::Text),
+            [None, None],
+            ArxmlIgnore::default(),
+        );
         assert_eq!(text.view, View::Text);
         assert_eq!(text.equal_view, Some(chosen.view));
         assert!(matches!(text.texts, [None, None]));
@@ -206,10 +241,28 @@ mod tests {
     fn identical_and_missing_sides() {
         let dir = tempfile::tempdir().unwrap();
         let (l, r) = pair(dir.path(), "a.txt", b"same\n", b"same\n");
-        let same = choose([&l, &r], "a.txt", "a.txt", [Some(b"same\n"), Some(b"same\n")], false, None, [None, None]);
+        let same = choose(
+            [&l, &r],
+            "a.txt",
+            "a.txt",
+            [Some(b"same\n"), Some(b"same\n")],
+            false,
+            None,
+            [None, None],
+            ArxmlIgnore::default(),
+        );
         assert!(same.identical);
         assert_eq!(same.view, View::Text);
-        let one = choose([&l, &r], "a.txt", "a.txt", [Some(b"same\n"), None], false, None, [None, None]);
+        let one = choose(
+            [&l, &r],
+            "a.txt",
+            "a.txt",
+            [Some(b"same\n"), None],
+            false,
+            None,
+            [None, None],
+            ArxmlIgnore::default(),
+        );
         assert!(!one.identical);
         assert_eq!(one.view, View::Text);
     }
@@ -219,7 +272,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (left, right) = (b"\x00\x01\x02binary".as_slice(), b"\x00\x01\x03binary".as_slice());
         let (l, r) = pair(dir.path(), "blob.bin", left, right);
-        let chosen = choose([&l, &r], "blob.bin", "blob.bin", [Some(left), Some(right)], true, None, [None, None]);
+        let chosen = choose(
+            [&l, &r],
+            "blob.bin",
+            "blob.bin",
+            [Some(left), Some(right)],
+            true,
+            None,
+            [None, None],
+            ArxmlIgnore::default(),
+        );
         assert_eq!(chosen.view, View::Hex);
         assert!(matches!(&chosen.texts, [Some(Ok(a)), Some(Ok(_))] if a.contains("00 01 02")), "{:?}", chosen.texts);
     }

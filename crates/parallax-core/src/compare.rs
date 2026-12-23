@@ -70,6 +70,8 @@ pub struct CompareOptions {
     /// Git revision only that counts. Ownership, ACLs and extended attributes are
     /// not compared.
     pub compare_metadata: bool,
+    /// Details of ARXML files that do not count: files that differ only in them are similar.
+    pub arxml: convert::ArxmlIgnore,
 }
 
 impl Default for CompareOptions {
@@ -83,6 +85,7 @@ impl Default for CompareOptions {
             verify_checksums: false,
             open_archives: true,
             compare_metadata: false,
+            arxml: convert::ArxmlIgnore::default(),
         }
     }
 }
@@ -1112,7 +1115,7 @@ impl<'a> Engine<'a> {
                         && convert::sniffs_content_rule(&l.name, &left_head)
                         && convert::sniffs_content_rule(&r.name, &right_head) =>
                 {
-                    Ok(match convert::content_equal(&l.name, &read_left()?, &read_right()?) {
+                    Ok(match convert::content_equal_ignoring(&l.name, &read_left()?, &read_right()?, self.opts.arxml) {
                         Some(reason) => (Status::Similar, Some(reason)),
                         None => (Status::Different, None),
                     })
@@ -1138,7 +1141,7 @@ impl<'a> Engine<'a> {
             return Ok((Status::Similar, Some(ENCODING_ONLY)));
         }
         if (content || sniff)
-            && let Some(reason) = convert::content_equal(&l.name, &left_data, &right_data)
+            && let Some(reason) = convert::content_equal_ignoring(&l.name, &left_data, &right_data, self.opts.arxml)
         {
             return Ok((Status::Similar, Some(reason)));
         }

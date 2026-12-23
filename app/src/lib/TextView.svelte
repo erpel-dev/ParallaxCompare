@@ -7,9 +7,11 @@
   import {
     api,
     defaultDiffOptions,
+    noArxmlIgnore,
     sourceText,
     END,
     theme,
+    type ArxmlIgnore,
     type EditInfo,
     type EditProblem,
     type FileDiffInfo,
@@ -34,6 +36,7 @@
   import { commentable, lineCommentable, linesBlocked, marksFor, prConversations } from "./prConversation.svelte";
   import Menu, { type MenuItem, type MenuContext } from "./Menu.svelte";
   import type { Command } from "./commands";
+  import ArxmlOptions from "./ArxmlOptions.svelte";
   import Dropdown from "./Dropdown.svelte";
   import Nav, { type NavActions } from "./Nav.svelte";
   import PathBar, { type SideEdit } from "./PathBar.svelte";
@@ -46,6 +49,7 @@
   let {
     session,
     path,
+    arxml: initialArxml,
     onDirty,
     onSwap,
     edit,
@@ -54,6 +58,8 @@
   }: {
     session: SessionInfo;
     path: string;
+    /** What the folder comparison it was opened from ignores in ARXML files. */
+    arxml?: ArxmlIgnore;
     onDirty?: (dirty: boolean) => void;
     onSwap?: () => void;
     edit?: [SideEdit, SideEdit];
@@ -76,7 +82,10 @@
   let options = $state(defaultDiffOptions());
   let syntaxOverride = $state<string>("");
   let view = $state<View | null>(null);
-  let flatbufferSchemas = $state<[string | null, string | null]>([null, null]);
+  /** Files chosen for views that need one: FlatBuffers schemas or firmware symbols. */
+  let companions = $state<[string | null, string | null]>([null, null]);
+  // svelte-ignore state_referenced_locally
+  let arxml = $state<ArxmlIgnore>(restore?.arxml ?? initialArxml ?? noArxmlIgnore());
   let syntaxNames = $state<string[]>([]);
   // Raw: a diff can have hundreds of thousands of sections, and deep reactivity
   // would wrap every one of them. `info` is only ever replaced as a whole.
@@ -584,18 +593,25 @@
 
   $effect(() => onDirty?.(anyDirty));
 
-  async function pickFlatbufferSchema(side: 0 | 1 | null) {
+  const COMPANIONS = {
+    flatbufferData: { noun: "Schema", what: "FlatBuffers schema", extensions: ["fbs", "bfbs"], beside: ".bfbs / .fbs" },
+    firmwareSymbols: { noun: "Symbols", what: "ELF, linker map or A2L", extensions: ["elf", "axf", "out", "map", "a2l"], beside: ".elf / .map / .a2l" },
+  } as const;
+  /** The view of these files that reads a file beside them. */
+  const companionView = $derived(info?.views.find((v): v is typeof v & { id: keyof typeof COMPANIONS } => v.id in COMPANIONS)?.id);
+
+  async function pickCompanion(id: keyof typeof COMPANIONS, side: 0 | 1 | null) {
     if (anyDirty || loading) return;
     try {
       const selected = await open({
-        title: side === null ? "FlatBuffers schema for both files" : `FlatBuffers schema for the ${side === 0 ? "left" : "right"} file`,
+        title: `${COMPANIONS[id].what} for ${side === null ? "both files" : `the ${side === 0 ? "left" : "right"} file`}`,
         multiple: false,
-        filters: [{ name: "FlatBuffers schema", extensions: ["fbs", "bfbs"] }],
+        filters: [{ name: COMPANIONS[id].what, extensions: [...COMPANIONS[id].extensions] }],
       });
       if (typeof selected !== "string") return;
-      if (side === null) flatbufferSchemas = [selected, selected];
-      else flatbufferSchemas[side] = selected;
-      view = "flatbufferData";
+      if (side === null) companions = [selected, selected];
+      else companions[side] = selected;
+      view = id;
       await load();
     } catch (e) {
       error = String(e);
@@ -604,7 +620,7 @@
 
   /** What the view shows, to show the same after one side was switched. */
   export function viewState(): TextViewState {
-    return { scrollTop: viewport?.scrollTop ?? 0, selected, view };
+    return { scrollTop: viewport?.scrollTop ?? 0, selected, view, arxml: $state.snapshot(arxml) };
   }
 
   // svelte-ignore state_referenced_locally
@@ -663,7 +679,7 @@
     problems = [null, null];
     const top = viewport?.scrollTop ?? 0;
     try {
-      const comparison = await api.openFileDiff(session.id, path, $state.snapshot(options), syntaxOverride || null, view, $state.snapshot(flatbufferSchemas));
+      const comparison = await api.openFileDiff(session.id, path, $state.snapshot(options), syntaxOverride || null, view, $state.snapshot(companions), $state.snapshot(arxml));
       // The tab was closed or loaded again meanwhile: nothing shows this diff.
       if (destroyed || run !== loads) {
         api.closeFileDiff(comparison.id);
@@ -1546,10 +1562,11 @@
       info?.view === "chatTemplate" ||
       info?.view === "reflowedText",
   );
+  const hasArxml = $derived(!!info?.views.some((v) => v.id === "arxmlStructure"));
   const optionsChanged = $derived.by(() => {
     const d = defaultDiffOptions();
     return (
-      options.whitespace !== d.whitespace || options.ignoreCase !== d.ignoreCase || options.histogram !== d.histogram || !!syntaxOverride
+      options.whitespace !== d.whitespace || options.ignoreCase !== d.ignoreCase || options.histogram !== d.histogram || !!syntaxOverride || (hasArxml && Object.values(arxml).some(Boolean))
     );
   });
 
@@ -1996,14 +2013,16 @@
       </select>
       <span class="sep"></span>
     {/if}
-    {#if info?.views.some((v) => v.id === "flatbufferData")}
-      <Dropdown label="Schemas">
-        <button disabled={anyDirty || loading} onclick={() => pickFlatbufferSchema(null)}>Schema for both files…</button>
-        <button disabled={anyDirty || loading} title={flatbufferSchemas[0] ?? "Automatic: same-name sidecar in the left source"} onclick={() => pickFlatbufferSchema(0)}>Left schema…</button>
-        <button disabled={anyDirty || loading} title={flatbufferSchemas[1] ?? "Automatic: same-name sidecar in the right source"} onclick={() => pickFlatbufferSchema(1)}>Right schema…</button>
-        <button disabled={anyDirty || loading} onclick={() => { flatbufferSchemas = [null, null]; view = null; load(); }}>Use automatic schemas</button>
-        <p class="dim">Left: {flatbufferSchemas[0] ?? "Automatic (.bfbs / .fbs sidecar)"}</p>
-        <p class="dim">Right: {flatbufferSchemas[1] ?? "Automatic (.bfbs / .fbs sidecar)"}</p>
+    {#if companionView}
+      {@const c = COMPANIONS[companionView]}
+      {@const automatic = `Automatic (${c.beside} of the same name)`}
+      <Dropdown label={companionView === "flatbufferData" ? "Schemas" : "Symbols"} title="{c.what} that “{info?.views.find((v) => v.id === companionView)?.label}” reads">
+        <button disabled={anyDirty || loading} onclick={() => pickCompanion(companionView, null)}>{c.noun} for both files…</button>
+        <button disabled={anyDirty || loading} title={companions[0] ?? automatic} onclick={() => pickCompanion(companionView, 0)}>Left {c.noun.toLowerCase()}…</button>
+        <button disabled={anyDirty || loading} title={companions[1] ?? automatic} onclick={() => pickCompanion(companionView, 1)}>Right {c.noun.toLowerCase()}…</button>
+        <button disabled={anyDirty || loading} onclick={() => { companions = [null, null]; view = null; load(); }}>Use the files beside them</button>
+        <p class="dim">Left: {companions[0] ?? automatic}</p>
+        <p class="dim">Right: {companions[1] ?? automatic}</p>
       </Dropdown>
     {/if}
 {#if info?.view !== "image"}
@@ -2032,7 +2051,7 @@
     <button class:on={wrapDetail} aria-pressed={wrapDetail} onclick={() => (wrapDetail = !wrapDetail)} disabled={!info} title="Wrap the displayed portion of the selected line in the pane under the rows">Wrap text</button>
     <span class="grow"></span>
     {#if anyDirty}<button class="primary" onclick={() => save()} disabled={!!busy} title="Save the changed sides (Ctrl+S)">Save</button>{/if}
-    <Dropdown label="Options" title="Whitespace, case, diff algorithm, syntax highlighting" changed={optionsChanged}>
+    <Dropdown label="Options" title="Whitespace, case, diff algorithm, syntax highlighting, ARXML details" changed={optionsChanged}>
       <p class="scope">Applies to this file comparison. Whitespace and case rules mark lines ≈ Similar.</p>
       <div class="field">
         <span>Whitespace</span>
@@ -2046,6 +2065,9 @@
       <label title="Can read better for moved code; slower on files with many repeated lines">
         <input type="checkbox" bind:checked={options.histogram} onchange={settingsChanged} /> Histogram diff instead of Myers
       </label>
+      {#if hasArxml}
+        <ArxmlOptions bind:ignore={arxml} disabled={anyDirty} onChange={() => load(true)} />
+      {/if}
       {#if hasSyntax}
         <div class="field">
           <span>Syntax highlighting</span>
