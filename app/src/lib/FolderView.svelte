@@ -6,7 +6,7 @@
   import { onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { ask } from "./confirm.svelte";
-  import { api, defaultCompareOptions, sourceText, type ArxmlIgnore, type CompareResult, type Node, type Operation, type OpResult, type PathsChanged, type PrAnnotation, type SessionInfo, type Side, type SourceSpec, type Version, type Versions } from "./api";
+  import { api, defaultCompareOptions, sourceText, type ArxmlIgnore, type CompareOptions, type CompareResult, type Node, type Operation, type OpResult, type PathsChanged, type PrAnnotation, type SessionInfo, type Side, type SourceSpec, type Version, type Versions } from "./api";
   import type { Command } from "./commands";
   import ArxmlOptions from "./ArxmlOptions.svelte";
   import Dropdown from "./Dropdown.svelte";
@@ -53,6 +53,7 @@
   let {
     session,
     onOpenFile,
+    onArxmlProject,
     onSwap,
     onCompareRows,
     edit,
@@ -64,6 +65,8 @@
   }: {
     session: SessionInfo;
     onOpenFile: (path: string, arxml: ArxmlIgnore) => void;
+    /** Compares all ARXML files as one model, with the options of this comparison. */
+    onArxmlProject: (options: CompareOptions) => void;
     onSwap: () => void;
     onCompareRows?: (a: RowSide, b: RowSide) => void;
     edit?: [SideEdit, SideEdit];
@@ -1443,6 +1446,7 @@
       { group, title: "Expand all folders", run: () => setAll(true) },
       { group, title: "Collapse all folders", run: () => setAll(false) },
       { group, title: flat ? "Show folders" : "Flat list: all files without folders", run: () => setFlat(!flat) },
+      { group, title: "Compare all ARXML files as one project", run: () => onArxmlProject($state.snapshot(options)) },
       { group, title: "Copy selection to the right", enabled: canCopy[1] && !op, run: () => copy(true) },
       { group, title: "Copy selection to the left", enabled: canCopy[0] && !op, run: () => copy(false) },
       { group, title: "Delete selection on the left", enabled: canDelete[0] && !op, run: () => remove(true) },
@@ -1571,6 +1575,9 @@
       {@render treeButtons()}
     {/if}
     <span class="grow"></span>
+    {#if result?.arxml}
+      <button onclick={() => onArxmlProject($state.snapshot(options))} title="Compare the models that all ARXML files of each side describe together: elements are found again in other files and packages">ARXML{#if !compact}{" "}project{/if}</button>
+    {/if}
     <Dropdown label={compact ? "⋯" : "Options"} title={compact ? "Expand, collapse, flat list and compare options" : "Compare rule, line endings, ARXML details, excluded files"} changed={optionsChanged}>
       {#if compact}<div class="treebtns">{@render treeButtons()}</div>{/if}
       <p class="scope">Applies to this comparison and the files opened from it.</p>
