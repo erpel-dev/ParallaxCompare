@@ -65,7 +65,7 @@ enum Item {
 fn local(tag: &str) -> &str {
     tag.rsplit(':').next().unwrap_or(tag)
 }
-fn is_reference(tag: &str) -> bool {
+pub(crate) fn is_reference(tag: &str) -> bool {
     tag.ends_with("-REF") || tag.ends_with("-TREF") || tag.ends_with("-IREF")
 }
 impl Node {
@@ -345,8 +345,8 @@ pub fn is_arxml(text: &str) -> bool {
 pub fn render(text: &str) -> Result<String, String> {
     render_ignoring(text, ArxmlIgnore::default())
 }
-/// The structure without the details that `ignore` leaves out.
-pub fn render_ignoring(text: &str, ignore: ArxmlIgnore) -> Result<String, String> {
+/// The document around its one AUTOSAR element, without what `ignore` leaves out.
+fn parse(text: &str, ignore: ArxmlIgnore) -> Result<Node, String> {
     let mut reader = Reader::from_str(text);
     let mut stack = vec![Node::default()];
     loop {
@@ -401,6 +401,14 @@ pub fn render_ignoring(text: &str, ignore: ArxmlIgnore) -> Result<String, String
         return Err("ARXML: expected one AUTOSAR root element".into());
     }
     drop(roots);
+    Ok(d)
+}
+/// The structure without the details that `ignore` leaves out.
+pub fn render_ignoring(text: &str, ignore: ArxmlIgnore) -> Result<String, String> {
+    let value = document(parse(text, ignore)?, ignore);
+    serde_json::to_string_pretty(&value).map(|s| s + "\n").map_err(|e| e.to_string())
+}
+fn document(d: Node, ignore: ArxmlIgnore) -> Value {
     let mut root = None;
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -431,7 +439,97 @@ pub fn render_ignoring(text: &str, ignore: ArxmlIgnore) -> Result<String, String
     if !after.is_empty() {
         object.insert("@after".into(), Value::Array(after));
     }
-    serde_json::to_string_pretty(&value).map(|s| s + "\n").map_err(|e| e.to_string())
+    value
+}
+
+/// A named element of a package, or a package without its elements and subpackages.
+pub(crate) struct Fragment {
+    /// AUTOSAR path, `/Package/Element`.
+    pub path: String,
+    pub tag: String,
+    /// The structure as compact JSON: equal text is equal content.
+    pub json: String,
+    /// For a package: it holds elements or packages.
+    pub holds: bool,
+    /// For a package: it says more than its name (a category, admin data, a comment).
+    pub extra: bool,
+}
+/// One ARXML file taken apart by AUTOSAR path, to be merged with the other files of
+/// a project.
+pub(crate) struct Parts {
+    /// What is left of the file without its packages: schema, comments, admin data.
+    pub header: String,
+    pub fragments: Vec<Fragment>,
+}
+/// The lists that hold packages, those of AUTOSAR 3 included.
+const PACKAGE_LISTS: [&str; 3] = ["AR-PACKAGES", "SUB-PACKAGES", "TOP-LEVEL-PACKAGES"];
+pub(crate) const PACKAGE: &str = "AR-PACKAGE";
+
+impl Node {
+    /// Moves the children that `take` accepts out of the lists named `lists`; a list
+    /// with nothing else in it goes too.
+    fn take_from(&mut self, lists: &[&str], take: impl Fn(&Node) -> bool) -> Vec<Node> {
+        let mut out = Vec::new();
+        self.content.retain_mut(|item| {
+            let Item::Element(list) = item else { return true };
+            if !lists.contains(&list.tag.as_str()) {
+                return true;
+            }
+            for item in std::mem::take(&mut list.content) {
+                match item {
+                    Item::Element(n) if take(&n) => out.push(n),
+                    other => list.content.push(other),
+                }
+            }
+            list.tidy();
+            !list.content.is_empty() || !list.attrs.is_empty()
+        });
+        out
+    }
+    /// Drops the white space around the elements of a list or package.
+    fn tidy(&mut self) {
+        self.content.retain(|c| !matches!(c, Item::Text(t) if t.trim().is_empty()));
+        self.preserve_space = false;
+    }
+    /// Takes the packages out of this package (or the root) into `out`.
+    fn split(&mut self, path: &str, ignore: ArxmlIgnore, out: &mut Vec<Fragment>) -> bool {
+        let packages = self.take_from(&PACKAGE_LISTS, |n| n.tag == PACKAGE && n.short_name().is_some());
+        let found = !packages.is_empty();
+        for mut package in packages {
+            let name = package.short_name().expect("only named packages are taken");
+            let path = format!("{path}/{name}");
+            let at = out.len();
+            let mut holds = package.split(&path, ignore, out);
+            for element in package.take_from(&["ELEMENTS"], |n| n.short_name().is_some()) {
+                holds = true;
+                let name = element.short_name().expect("only named elements are taken");
+                out.push(Fragment {
+                    path: format!("{path}/{name}"),
+                    tag: element.tag.clone(),
+                    json: element.value(ignore).to_string(),
+                    holds: false,
+                    extra: true,
+                });
+            }
+            package.tidy();
+            let extra = !package.attrs.is_empty() || package.content.len() > 1;
+            let (tag, json) = (package.tag.clone(), package.value(ignore).to_string());
+            out.insert(at, Fragment { path, tag, json, holds, extra });
+        }
+        self.tidy();
+        found
+    }
+}
+/// Takes a file apart into its elements, by AUTOSAR path.
+pub(crate) fn parts(text: &str, ignore: ArxmlIgnore) -> Result<Parts, String> {
+    let mut document_node = parse(text, ignore)?;
+    let mut fragments = Vec::new();
+    for item in &mut document_node.content {
+        if let Item::Element(root) = item {
+            root.split("", ignore, &mut fragments);
+        }
+    }
+    Ok(Parts { header: document(document_node, ignore).to_string(), fragments })
 }
 #[cfg(test)]
 mod tests {

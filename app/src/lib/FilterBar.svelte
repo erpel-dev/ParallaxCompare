@@ -4,7 +4,7 @@
     label: string;
     count: number;
     title?: string;
-    tone?: "same" | "similar" | "different" | "left" | "right" | "error";
+    tone?: "same" | "moved" | "similar" | "different" | "left" | "right" | "error";
   }
 </script>
 
@@ -77,6 +77,7 @@
   b { background: var(--panel); padding: 0 4px; border-radius: 3px; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
   button.on b { background: var(--sel); }
   .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); flex-shrink: 0; }
+  .moved { background: var(--accent); }
   .similar { background: var(--similar); }
   .different { background: var(--diff); }
   .left { background: var(--left-only); }

@@ -37,7 +37,7 @@ globset = "0.4"
 parking_lot = "0.12"
 thiserror = "2"
 serde.workspace = true
-serde_json = { workspace = true, features = ["preserve_order"] }
+serde_json = { workspace = true, features = ["preserve_order", "unbounded_depth"] }
 url = "2"
 tempfile = "3"
 quick-xml = "0.42"
