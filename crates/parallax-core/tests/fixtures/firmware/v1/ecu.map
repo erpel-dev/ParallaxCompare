@@ -1,0 +1,154 @@
+
+There are no discarded input sections
+
+Memory Configuration
+
+Name             Origin             Length             Attributes
+FLASH            0x08000000         0x00010000         xr
+CALIB            0x08010000         0x00004000         r
+RAM              0x20000000         0x00004000         xrw
+*default*        0x00000000         0xffffffff
+
+Linker script and memory map
+
+LOAD startup.o
+LOAD can.o
+LOAD engine.o
+LOAD main.o
+LOAD /usr/lib/gcc/arm-none-eabi/13.2.1/thumb/v7e-m/nofp/libgcc.a
+
+.isr_vector     0x08000000       0x10
+ *(.isr_vector)
+ .isr_vector    0x08000000       0x10 startup.o
+                0x08000000                VectorTable
+
+.text           0x08000010      0x164
+ *(.text .text.*)
+ .text          0x08000010        0x0 startup.o
+ .text.Default_Handler
+                0x08000010        0x2 startup.o
+                0x08000010                HardFault_Handler
+                0x08000010                NMI_Handler
+                0x08000010                Default_Handler
+ *fill*         0x08000012        0x2 
+ .text.Reset_Handler
+                0x08000014       0x40 startup.o
+                0x08000014                Reset_Handler
+ .text          0x08000054        0x0 can.o
+ .text.Can_Init
+                0x08000054       0x44 can.o
+                0x08000054                Can_Init
+ .text.Can_MainFunction
+                0x08000098       0x20 can.o
+                0x08000098                Can_MainFunction
+ .text          0x080000b8        0x0 engine.o
+ .text.Engine_Ignition
+                0x080000b8       0x1c engine.o
+                0x080000b8                Engine_Ignition
+ .text.Engine_Fuel
+                0x080000d4       0x28 engine.o
+                0x080000d4                Engine_Fuel
+ .text.Engine_MainFunction
+                0x080000fc       0x28 engine.o
+                0x080000fc                Engine_MainFunction
+ .text          0x08000124        0x0 main.o
+ .text.startup.main
+                0x08000124       0x40 main.o
+                0x08000124                main
+ *(.rodata .rodata.*)
+ .rodata.Engine_Version
+                0x08000164        0xd engine.o
+                0x08000164                Engine_Version
+                0x08000174                        . = ALIGN (0x4)
+ *fill*         0x08000171        0x3 
+
+.glue_7         0x08000174        0x0
+ .glue_7        0x08000174        0x0 linker stubs
+
+.glue_7t        0x08000174        0x0
+ .glue_7t       0x08000174        0x0 linker stubs
+
+.vfp11_veneer   0x08000174        0x0
+ .vfp11_veneer  0x08000174        0x0 linker stubs
+
+.v4_bx          0x08000174        0x0
+ .v4_bx         0x08000174        0x0 linker stubs
+
+.iplt           0x08000174        0x0
+ .iplt          0x08000174        0x0 startup.o
+
+.calib          0x08010000       0x4c
+ *(.calib .calib.*)
+ .calib.Can_Config
+                0x08010000       0x18 can.o
+                0x08010000                Can_Config
+ .calib.KF_FuelMap
+                0x08010018       0x20 engine.o
+                0x08010018                KF_FuelMap
+ .calib.K_IdleSpeed
+                0x08010038        0x2 engine.o
+                0x08010038                K_IdleSpeed
+ .calib.KL_IgnitionAdvance
+                0x0801003a       0x10 engine.o
+                0x0801003a                KL_IgnitionAdvance
+                0x0801004c                        . = ALIGN (0x4)
+ *fill*         0x0801004a        0x2 
+
+.rel.dyn        0x0801004c        0x0
+ .rel.iplt      0x0801004c        0x0 startup.o
+
+.data           0x20000000        0x4 load address 0x08000174
+                0x20000000                        __data_start = .
+ *(.data .data.*)
+ .data          0x20000000        0x0 startup.o
+ .data          0x20000000        0x0 can.o
+ .data          0x20000000        0x0 engine.o
+ .data.Engine_TargetSpeed
+                0x20000000        0x2 engine.o
+                0x20000000                Engine_TargetSpeed
+ .data          0x20000002        0x0 main.o
+                0x20000004                        . = ALIGN (0x4)
+ *fill*         0x20000002        0x2 
+                0x20000004                        __data_end = .
+                0x08000174                        __data_load = LOADADDR (.data)
+
+.igot.plt       0x20000004        0x0 load address 0x08000178
+ .igot.plt      0x20000004        0x0 startup.o
+
+.bss            0x20000004       0x48 load address 0x08000178
+                0x20000004                        __bss_start = .
+ *(.bss .bss.* COMMON)
+ .bss           0x20000004        0x0 startup.o
+ .bss           0x20000004        0x0 can.o
+ .bss.Can_Registers
+                0x20000004       0x40 can.o
+                0x20000004                Can_Registers
+ .bss           0x20000044        0x0 engine.o
+ .bss.speed     0x20000044        0x2 engine.o
+ .bss           0x20000046        0x0 main.o
+ *fill*         0x20000046        0x2 
+ .bss.output    0x20000048        0x4 main.o
+                0x20000048                output
+                0x2000004c                        . = ALIGN (0x4)
+                0x2000004c                        __bss_end = .
+                0x20004000                        __stack = (ORIGIN (RAM) + LENGTH (RAM))
+OUTPUT(ecu.elf elf32-littlearm)
+LOAD linker stubs
+
+.comment        0x00000000       0x26
+ .comment       0x00000000       0x26 startup.o
+                                 0x27 (size before relaxing)
+ .comment       0x00000026       0x27 can.o
+ .comment       0x00000026       0x27 engine.o
+ .comment       0x00000026       0x27 main.o
+
+.ARM.attributes
+                0x00000000       0x2e
+ .ARM.attributes
+                0x00000000       0x2e startup.o
+ .ARM.attributes
+                0x0000002e       0x2e can.o
+ .ARM.attributes
+                0x0000005c       0x2e engine.o
+ .ARM.attributes
+                0x0000008a       0x2e main.o

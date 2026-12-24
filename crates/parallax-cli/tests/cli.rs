@@ -403,3 +403,90 @@ fn direct_metadata_compare_covers_similar_files() {
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("other permissions"), "{out}");
 }
+
+#[test]
+fn firmware_images_are_compared_by_symbol() {
+    let fixture =
+        |name: &str| format!("{}/../parallax-core/tests/fixtures/firmware/{name}", env!("CARGO_MANIFEST_DIR"));
+    let (code, out) = parallax(&[&fixture("v1/ecu.hex"), &fixture("v2/ecu.hex")]);
+    assert_eq!(code, 1);
+    assert!(out.starts_with("Comparing as: Firmware by symbol\n"), "{out}");
+    let summary = out.lines().nth(1).unwrap();
+    assert!(summary.contains("KL_IgnitionAdvance (1 byte)") && summary.contains("1 added: Can_BusOff"), "{summary}");
+    assert!(out.contains("-  KL_IgnitionAdvance+0000 │") && out.contains("+  KL_IgnitionAdvance+0000 │"), "{out}");
+
+    // Without a file beside them, by address; or with the symbols that are named.
+    let dir = tempfile::tempdir().unwrap();
+    let copy = |name: &str| {
+        let to = dir.path().join(name.replace('/', "-"));
+        std::fs::copy(fixture(name), &to).unwrap();
+        to.to_string_lossy().into_owned()
+    };
+    let (l, r) = (copy("v1/ecu.hex"), copy("v2/ecu.hex"));
+    assert!(parallax(&[&l, &r]).1.starts_with("Comparing as: Firmware address map\n"));
+    let (v1, v2) = (fixture("v1/ecu.elf"), fixture("v2/ecu.map"));
+    let (code, out) = parallax(&[&l, &r, "--symbols", &v1, "--right-symbols", &v2, "--json"]);
+    let json = json_of(&out);
+    assert_eq!((code, &json["view"]), (1, &"Firmware by symbol".into()));
+    assert!(json["summary"].as_str().unwrap().contains("Can_BusOff"), "{}", json["summary"]);
+    assert_eq!(parallax(&[&l, &r, "--symbols", &l]).0, 2);
+
+    // A file that is named is read, on either side and also for identical images.
+    for flag in ["--symbols", "--left-symbols", "--right-symbols"] {
+        assert_eq!(parallax(&[&l, &r, flag, "missing.elf"]).0, 2, "{flag}");
+        assert_eq!(parallax(&[&l, &l, flag, "missing.elf", "--json"]).0, 2, "{flag}");
+    }
+    assert_eq!(parallax(&[&l, &l, "--symbols", &v1]).0, 0);
+    assert_eq!(parallax(&[&l, &l, "--left-symbols", &v1, "--right-symbols", &fixture("v2/ecu.elf")]).0, 1);
+
+    // The two images can have different formats.
+    let (code, out) = parallax(&[&fixture("v1/ecu.hex"), &fixture("v2/ecu.s19")]);
+    assert_eq!(code, 1);
+    assert!(out.starts_with("Comparing as: Firmware by symbol\n") && out.contains("1 added: Can_BusOff"), "{out}");
+
+    // Bytes without a symbol that only moved are a difference.
+    let (code, out) = parallax(&[&fixture("edge/base/ecu.hex"), &fixture("edge/moved/ecu.hex")]);
+    assert_eq!(code, 1);
+    assert!(out.contains("+(start of .payload) │ 0x00003000"), "{out}");
+    assert_eq!(parallax(&[&v1, &v2, "--symbols", &v1]).0, 2);
+
+    // A map of a linker that is not known does not get in the way.
+    std::fs::write(dir.path().join("v1-ecu.map"), "IAR ELF Linker").unwrap();
+    std::fs::write(dir.path().join("v2-ecu.map"), "IAR ELF Linker").unwrap();
+    let (code, out) = parallax(&[&l, &r]);
+    assert_eq!(code, 1);
+    assert!(out.starts_with("Comparing as: Firmware address map\n"), "{out}");
+}
+
+#[test]
+fn arxml_details_can_be_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |side: &str, uuid: &str, refs: [&str; 2], length: u32| {
+        let folder = dir.path().join(side);
+        std::fs::create_dir_all(&folder).unwrap();
+        let refs: String = refs.iter().map(|r| format!("<I-SIGNAL-REF DEST=\"I-SIGNAL\">{r}</I-SIGNAL-REF>")).collect();
+        let text = format!(
+            "<AUTOSAR><!--{side}--><I-SIGNAL-GROUP UUID=\"{uuid}\"><SHORT-NAME>G</SHORT-NAME><ADMIN-DATA><LANGUAGE>{side}</LANGUAGE></ADMIN-DATA><I-SIGNAL-REFS>{refs}</I-SIGNAL-REFS><LENGTH>{length}</LENGTH></I-SIGNAL-GROUP></AUTOSAR>"
+        );
+        std::fs::write(folder.join("system.arxml"), text).unwrap();
+        folder.to_string_lossy().into_owned()
+    };
+    let (l, r) = (write("l", "1", ["/S/A", "/S/B"], 8), write("r", "2", ["/S/B", "/S/A"], 8));
+    let files = |side: &str| format!("{side}/system.arxml");
+    assert_eq!(parallax(&[&l, &r]).0, 1);
+    // Each detail alone is not enough: the others still differ.
+    for detail in ["uuids", "admin-data", "comments", "reference-order", "uuids,admin-data,comments"] {
+        assert_eq!(parallax(&[&l, &r, "--arxml-ignore", detail]).0, 1, "{detail}");
+        assert_eq!(parallax(&[&files(&l), &files(&r), "--arxml-ignore", detail]).0, 1, "{detail}");
+    }
+    for all in ["all", "uuids,admin-data,comments,reference-order"] {
+        assert_eq!(parallax(&[&l, &r, "--arxml-ignore", all]).0, 0);
+        assert_eq!(parallax(&[&files(&l), &files(&r), "--arxml-ignore", all]).0, 0);
+    }
+    let r = write("r", "2", ["/S/B", "/S/A"], 16);
+    let (code, out) = parallax(&[&files(&l), &files(&r), "--arxml-ignore", "all", "-U0"]);
+    assert_eq!(code, 1);
+    let changed: Vec<_> =
+        out.lines().filter(|l| l.starts_with(['-', '+']) && !l.starts_with("---") && !l.starts_with("+++")).collect();
+    assert_eq!(changed.len(), 2, "{out}");
+}

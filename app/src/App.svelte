@@ -14,7 +14,7 @@
   import NewCompare from "./lib/NewCompare.svelte";
   import type { SideEdit } from "./lib/PathBar.svelte";
   import TextView from "./lib/TextView.svelte";
-  import { api, isPullRequestUrl, sourceName, sourceText, type MergeRequest, type PullRequestInfo, type SessionInfo, type SourceOptions, type SourceSpec } from "./lib/api";
+  import { api, isPullRequestUrl, sourceName, sourceText, type ArxmlIgnore, type MergeRequest, type PullRequestInfo, type SessionInfo, type SourceOptions, type SourceSpec } from "./lib/api";
   import type { NavActions } from "./lib/Nav.svelte";
   import type { Command } from "./lib/commands";
   import Palette from "./lib/Palette.svelte";
@@ -53,6 +53,8 @@
     title: string;
     session: SessionInfo;
     path: string;
+    /** What the folder comparison it was opened from ignores in ARXML files. */
+    arxml?: ArxmlIgnore;
     /** Set for a comparison of two files; a file opened from a folder comparison shares that session. */
     request?: Request;
     dirty?: boolean;
@@ -450,13 +452,13 @@
     if (!tabs.length) newTab();
   }
 
-  function openFile(session: SessionInfo, path: string) {
+  function openFile(session: SessionInfo, path: string, arxml: ArxmlIgnore) {
     const existing = tabs.find((t) => t.kind === "text" && t.session.id === session.id && t.path === path);
     if (existing) {
       active = existing.key;
       return;
     }
-    add({ key: nextKey++, kind: "text", title: baseName(path), session, path });
+    add({ key: nextKey++, kind: "text", title: baseName(path), session, path, arxml });
   }
 
   /** The mouse's back and forward buttons move through the active tab's history. */
@@ -730,7 +732,7 @@
           <FolderView
             bind:this={views[tab.key]}
             session={tab.session}
-            onOpenFile={(p) => openFile(tab.session, p)}
+            onOpenFile={(p, arxml) => openFile(tab.session, p, arxml)}
             onSwap={() => swap(tab)}
             onCompareRows={(a, b) => compareRows(tab, a, b)}
             edit={sideEdits(tab)}
@@ -745,6 +747,7 @@
             bind:this={views[tab.key]}
             session={tab.session}
             path={tab.path}
+            arxml={tab.arxml}
             onDirty={(d) => (tab.dirty = d)}
             onSwap={() => swap(tab)}
             edit={sideEdits(tab)}

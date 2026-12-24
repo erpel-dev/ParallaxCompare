@@ -91,9 +91,15 @@ pub fn executable_summary(data: &[u8]) -> Result<String> {
 }
 
 /// A contiguous run of bytes at an address.
-struct Segment {
-    start: u64,
-    bytes: Vec<u8>,
+pub(super) struct Segment {
+    pub start: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl Segment {
+    pub fn end(&self) -> u64 {
+        self.start + self.bytes.len() as u64
+    }
 }
 
 fn hex_byte(s: &[u8], i: usize) -> Option<u8> {
@@ -211,22 +217,29 @@ fn merge(mut records: Vec<Segment>, notes: &mut Vec<String>) -> Vec<Segment> {
     out
 }
 
-/// Intel HEX / S-record as a memory map: one line per 16-byte aligned address, so
-/// files with different record lengths or record order still line up.
-pub fn firmware_map(data: &[u8]) -> Result<String> {
+/// The contents of an Intel HEX or S-record file by address, and what was odd about it.
+pub(super) fn firmware_segments(data: &[u8]) -> Result<(Vec<Segment>, Vec<String>)> {
     let mut notes = Vec::new();
     let segments = merge(parse_records(data, &mut notes), &mut notes);
     let total: usize = segments.iter().map(|s| s.bytes.len()).sum();
     if total > MAX_HEX_BYTES * 4 {
         return Err(Error::Unsupported(format!("{total} bytes of firmware data is too large to show")));
     }
+    Ok((segments, notes))
+}
+
+/// Intel HEX / S-record as a memory map: one line per 16-byte aligned address, so
+/// files with different record lengths or record order still line up.
+pub fn firmware_map(data: &[u8]) -> Result<String> {
+    let (segments, notes) = firmware_segments(data)?;
+    let total: usize = segments.iter().map(|s| s.bytes.len()).sum();
     let mut out = String::new();
     let _ = writeln!(out, "{} bytes in {} segment(s)", total, segments.len());
     for note in &notes {
         let _ = writeln!(out, "! {note}");
     }
     for seg in &segments {
-        let end = seg.start + seg.bytes.len() as u64;
+        let end = seg.end();
         let _ = writeln!(out, "\n--- 0x{:08X} .. 0x{:08X} ({} bytes) ---", seg.start, end - 1, seg.bytes.len());
         let mut row = seg.start & !0xF;
         while row < end {

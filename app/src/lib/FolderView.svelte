@@ -6,8 +6,9 @@
   import { onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { ask } from "./confirm.svelte";
-  import { api, defaultCompareOptions, sourceText, type CompareResult, type Node, type Operation, type OpResult, type PathsChanged, type PrAnnotation, type SessionInfo, type Side, type SourceSpec, type Version, type Versions } from "./api";
+  import { api, defaultCompareOptions, sourceText, type ArxmlIgnore, type CompareResult, type Node, type Operation, type OpResult, type PathsChanged, type PrAnnotation, type SessionInfo, type Side, type SourceSpec, type Version, type Versions } from "./api";
   import type { Command } from "./commands";
+  import ArxmlOptions from "./ArxmlOptions.svelte";
   import Dropdown from "./Dropdown.svelte";
   import FilterBar, { type CountFilter } from "./FilterBar.svelte";
   import Menu, { type MenuItem, type MenuContext } from "./Menu.svelte";
@@ -62,7 +63,7 @@
     onOpenComparison,
   }: {
     session: SessionInfo;
-    onOpenFile: (path: string) => void;
+    onOpenFile: (path: string, arxml: ArxmlIgnore) => void;
     onSwap: () => void;
     onCompareRows?: (a: RowSide, b: RowSide) => void;
     edit?: [SideEdit, SideEdit];
@@ -180,7 +181,7 @@
       return;
     }
     prConversations.focus = { session: session.id, path: a.path, line: a.startLine };
-    onOpenFile(a.path);
+    onOpenFile(a.path, $state.snapshot(options.arxml));
   }
   /** Only files (and their folders) with comments or findings. */
   let onlyCommented = $state(false);
@@ -194,7 +195,7 @@
     const thread = pr?.data?.threads[index];
     if (!thread) return;
     prConversations.focus = { session: session.id, path: thread.path, thread: index };
-    onOpenFile(thread.path);
+    onOpenFile(thread.path, $state.snapshot(options.arxml));
   }
 
   const rows = $derived.by(() => {
@@ -922,7 +923,7 @@
   function openComparison(path: string) {
     const right = sidePath(path, false);
     if (right !== path && onCompareRows) onCompareRows({ path, left: true }, { path: right, left: false });
-    else onOpenFile(path);
+    else onOpenFile(path, $state.snapshot(options.arxml));
   }
 
   function selectOnly(path: string) {
@@ -1297,6 +1298,7 @@
       options.compareContents !== d.compareContents ||
       options.verifyChecksums !== d.verifyChecksums ||
       !!options.compareMetadata !== d.compareMetadata ||
+      Object.values(options.arxml).some(Boolean) ||
       options.excludes.join("\n") !== d.excludes.join("\n")
     );
   });
@@ -1514,7 +1516,7 @@
   <div class="foot">
     Rules for ≈, set in Options:
     <span class:on={options.ignoreLineEndings}>line endings {options.ignoreLineEndings ? "ignored" : "count"}</span> ·
-    <span class:on={options.compareContents}>equal content {options.compareContents ? "is similar" : "is different"}</span> (documents, images, data such as JSON, YAML, TOML, code without comments)
+    <span class:on={options.compareContents}>equal content {options.compareContents ? "is similar" : "is different"}</span> (documents, images, data such as JSON, YAML, TOML, code without comments){#if Object.values(options.arxml).some(Boolean)}{" "}· <span class="on">some ARXML details ignored</span>{/if}
   </div>
 {/snippet}
 
@@ -1569,7 +1571,7 @@
       {@render treeButtons()}
     {/if}
     <span class="grow"></span>
-    <Dropdown label={compact ? "⋯" : "Options"} title={compact ? "Expand, collapse, flat list and compare options" : "Compare rule, line endings, excluded files"} changed={optionsChanged}>
+    <Dropdown label={compact ? "⋯" : "Options"} title={compact ? "Expand, collapse, flat list and compare options" : "Compare rule, line endings, ARXML details, excluded files"} changed={optionsChanged}>
       {#if compact}<div class="treebtns">{@render treeButtons()}</div>{/if}
       <p class="scope">Applies to this comparison and the files opened from it.</p>
       <div class="field">
@@ -1592,6 +1594,7 @@
       <label title="For backups: files with the same content but other permissions, or a modification time more than 2 seconds apart, are marked ≠ with the reason. Against a Git revision only the executable bit counts. Ownership, ACLs and extended attributes are not compared.">
         <input type="checkbox" bind:checked={options.compareMetadata} onchange={() => run()} /> Permissions and times count too <small>affects ≠</small>
       </label>
+      <ArxmlOptions bind:ignore={options.arxml} disabled={options.mode === "quick" || !options.compareContents} affects="affects ≈" onChange={() => run()} />
       <div class="field">
         <span>Exclude (globs, comma separated)</span>
         <input

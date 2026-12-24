@@ -123,6 +123,34 @@ test('switching from AUTOSAR structure to ECUC values drops the old row selectio
   assert.doesNotMatch(await status.innerText(), /Row 2 of 1/);
 });
 
+test('ARXML details ignored in a folder comparison are ignored in the files opened from it', async () => {
+  await page.goto(origin + '/?arxml');
+  await page.getByRole('button', { name: /^Options/ }).click();
+  await page.getByRole('checkbox', { name: /UUIDs/ }).check();
+  await waitForCount('run_compare', 2);
+  assert.deepEqual((await calls('run_compare'))[1].options.arxml, { uuids: true, adminData: false, comments: false, referenceOrder: false });
+
+  await row('metadata.arxml').dblclick();
+  await waitForCount('open_file_diff', 1);
+  assert.equal((await calls('open_file_diff'))[0].arxml.uuids, true);
+  await page.getByRole('button', { name: /^Options/ }).click();
+  await page.getByRole('checkbox', { name: /Order of reference lists/ }).check();
+  await waitForCount('open_file_diff', 2);
+  assert.deepEqual((await calls('open_file_diff'))[1].arxml, { uuids: true, adminData: false, comments: false, referenceOrder: true });
+});
+
+test('firmware images offer to choose the file with symbols', async () => {
+  await page.goto(origin + '/?firmware');
+  await row('ecu.hex').dblclick();
+  await page.getByText('1 symbol changed: K_IdleSpeed (1 byte).').waitFor();
+  await page.getByRole('button', { name: /^Symbols/ }).click();
+  await page.getByText('Left: Automatic (.elf / .map / .a2l of the same name)').waitFor();
+  await page.getByRole('button', { name: 'Right symbols…' }).click();
+  await waitForCount('open_file_diff', 2);
+  const call = (await calls('open_file_diff'))[1];
+  assert.deepEqual([call.view, call.companions], ['firmwareSymbols', [null, '/build/ecu.map']]);
+});
+
 test('shows the result, with identical folders closed and counted', async () => {
   const shown = await names();
   // Folders with differences are open; the identical one is a single row.

@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use parallax_core::compare::{self, CompareMode, CompareOptions, Control, Node, Status};
-use parallax_core::convert::{self, View};
+use parallax_core::convert::{self, ArxmlIgnore, View};
 use parallax_core::source::{IgnoredFiles, Source, SourceOptions, SourceSpec, open_pair};
 use parallax_core::text::{self, TextDoc};
 use parallax_core::textdiff::{self, DiffOptions, RowKind, WhitespaceMode};
@@ -41,6 +41,23 @@ struct Cli {
     /// FlatBuffers schema for the right file, overriding --schema.
     #[arg(long, value_name = "SCHEMA", conflicts_with = "raw")]
     right_schema: Option<String>,
+
+    /// ELF, linker map or A2L that names the bytes of both firmware images, HEX or
+    /// S-record (files with the same name beside them are found by themselves).
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["raw", "schema"])]
+    symbols: Option<String>,
+
+    /// Symbols of the left firmware image, overriding --symbols.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["raw", "schema"])]
+    left_symbols: Option<String>,
+
+    /// Symbols of the right firmware image, overriding --symbols.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["raw", "schema"])]
+    right_symbols: Option<String>,
+
+    /// Details of ARXML files that do not count as differences.
+    #[arg(long, value_enum, value_name = "DETAILS", value_delimiter = ',')]
+    arxml_ignore: Vec<ArxmlDetail>,
 
     /// Compare a Git revision on the left against its merge-base with the right revision
     #[arg(long)]
@@ -136,6 +153,32 @@ enum Ws {
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
+enum ArxmlDetail {
+    /// UUID attributes, timestamps and checksums
+    Uuids,
+    /// ADMIN-DATA: document revisions and vendor data
+    AdminData,
+    /// XML comments
+    Comments,
+    /// The order of lists that hold only references
+    ReferenceOrder,
+    /// All of these
+    All,
+}
+
+impl Cli {
+    fn arxml(&self) -> ArxmlIgnore {
+        let on = |d| self.arxml_ignore.contains(&d) || self.arxml_ignore.contains(&ArxmlDetail::All);
+        ArxmlIgnore {
+            uuids: on(ArxmlDetail::Uuids),
+            admin_data: on(ArxmlDetail::AdminData),
+            comments: on(ArxmlDetail::Comments),
+            reference_order: on(ArxmlDetail::ReferenceOrder),
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum ColorMode {
     Auto,
     Always,
@@ -224,6 +267,14 @@ fn run(cli: &Cli) -> Result<bool> {
             "--schema, --left-schema and --right-schema apply to file comparisons; use same-name .fbs/.bfbs sidecars inside folder comparisons"
         );
     }
+    if cli.symbols.is_some() || cli.left_symbols.is_some() || cli.right_symbols.is_some() {
+        let image = |s: &Source| Ok::<_, anyhow::Error>(s.is_file()? && convert::firmware::is_candidate(&s.root));
+        if !image(&left)? || !image(&right)? {
+            anyhow::bail!(
+                "--symbols, --left-symbols and --right-symbols apply to two firmware images (HEX or S-record)"
+            );
+        }
+    }
     let paint = Paint(match cli.color {
         ColorMode::Always => true,
         ColorMode::Never => false,
@@ -243,6 +294,7 @@ fn compare_folders(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> R
         compare_contents: !cli.bytes,
         verify_checksums: cli.verify_archives,
         compare_metadata: cli.metadata,
+        arxml: cli.arxml(),
         includes: cli.include.clone(),
         ..Default::default()
     };
@@ -395,8 +447,13 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
     };
     let schemas =
         [cli.left_schema.as_deref().or(cli.schema.as_deref()), cli.right_schema.as_deref().or(cli.schema.as_deref())];
+    let symbols = [
+        cli.left_symbols.as_deref().or(cli.symbols.as_deref()),
+        cli.right_symbols.as_deref().or(cli.symbols.as_deref()),
+    ];
+    let companions = [schemas[0].or(symbols[0]), schemas[1].or(symbols[1])];
     if *left_data == *right_data
-        && schemas.iter().all(Option::is_none)
+        && companions.iter().all(Option::is_none)
         && !convert::flatbuffers::has_schema(left, "")
         && !convert::flatbuffers::has_schema(right, "")
     {
@@ -410,13 +467,8 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
     }
     // Documents, executables, firmware and images are compared through their content view.
     let name = left.root.rsplit('/').next().unwrap_or_default();
-    let view = if cli.raw {
-        View::Text
-    } else {
-        let l = convert::views_for_source(left, "", name, &left_data, schemas[0]);
-        let r = convert::views_for_source(right, "", name, &right_data, schemas[1]);
-        l.into_iter().find(|v| r.contains(v)).unwrap_or(View::Hex)
-    };
+    let (views, names) = convert::shared_views([left, right], "", name, [&left_data, &right_data], companions);
+    let mut view = if cli.raw { View::Text } else { views.first().copied().unwrap_or(View::Hex) };
     if view == View::Image {
         let d = convert::image_diff(name, Some(&left_data), Some(&right_data))?;
         let same = d.note.is_none() && d.different_pixels == 0;
@@ -454,17 +506,33 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
     let (a, b) = if view == View::Text {
         (text::decode(&left_data), text::decode(&right_data))
     } else {
-        let render = |source: &Source, data: &[u8], schema| {
-            convert::render_source(view, source, "", name, data, schema)
+        let render = |view: View, side: usize, data: &[u8]| {
+            convert::render_source(view, [left, right][side], "", &names[side], data, companions[side], cli.arxml())
                 .with_context(|| format!("{} view", view.label()))
         };
-        (
-            text::decode(render(left, &left_data, schemas[0])?.as_bytes()),
-            text::decode(render(right, &right_data, schemas[1])?.as_bytes()),
-        )
+        let both = |view| -> Result<_> {
+            Ok((
+                text::decode(render(view, 0, &left_data)?.as_bytes()),
+                text::decode(render(view, 1, &right_data)?.as_bytes()),
+            ))
+        };
+        match both(view) {
+            // Files beside the images that turn out to have no symbols for them (another
+            // linker's map, say) do not stand in the way of the comparison.
+            Err(e) if view == View::FirmwareSymbols && symbols.iter().all(Option::is_none) => {
+                eprintln!("parallax: {e:#}; comparing by address");
+                view = View::Firmware;
+                both(view)?
+            }
+            texts => texts?,
+        }
     };
     if view != View::Text && !cli.json {
         writeln!(out, "Comparing as: {}", view.label())?;
+    }
+    let summary = (view == View::FirmwareSymbols).then(|| convert::firmware::changes(&a.text, &b.text));
+    if let Some(summary) = summary.as_ref().filter(|_| !cli.json) {
+        writeln!(out, "{summary}")?;
     }
     let opts = DiffOptions {
         whitespace: match cli.whitespace {
@@ -485,7 +553,7 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
         return Ok(false);
     }
     if cli.json {
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "identical": same,
             "kind": "text",
             "view": view.label(),
@@ -495,6 +563,9 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
             "left": { "encoding": a.encoding, "lineEnding": a.line_ending },
             "right": { "encoding": b.encoding, "lineEnding": b.line_ending },
         });
+        if let Some(summary) = summary {
+            value["summary"] = summary.into();
+        }
         json(&mut out, value)?;
         return Ok(same);
     }

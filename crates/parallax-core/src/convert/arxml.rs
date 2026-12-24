@@ -3,17 +3,56 @@ use quick_xml::{
     Reader,
     events::{BytesStart, Event},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+
+/// Details of an ARXML that do not count as differences. All off by default:
+/// the structure shows everything the file says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ArxmlIgnore {
+    /// `UUID` attributes, and the timestamp (`T`) and checksum (`S`) any element can carry.
+    pub uuids: bool,
+    /// `ADMIN-DATA` elements: language, document revisions and vendor data (`SDG`).
+    pub admin_data: bool,
+    /// XML comments.
+    pub comments: bool,
+    /// The order of lists that hold only references, which are matched by target instead.
+    pub reference_order: bool,
+}
+
+impl ArxmlIgnore {
+    pub fn any(self) -> bool {
+        self != Self::default()
+    }
+
+    /// What is ignored, for a note: `UUIDs, timestamps and checksums; admin data`.
+    pub fn describe(self) -> String {
+        [
+            (self.uuids, "UUIDs, timestamps and checksums"),
+            (self.admin_data, "admin data"),
+            (self.comments, "comments"),
+            (self.reference_order, "the order of reference lists"),
+        ]
+        .iter()
+        .filter_map(|(on, what)| on.then_some(*what))
+        .collect::<Vec<_>>()
+        .join("; ")
+    }
+}
+
 #[derive(Default)]
 struct Node {
     tag: String,
     attrs: BTreeMap<String, String>,
     content: Vec<Item>,
     preserve_space: bool,
+    /// Something in it was left out.
+    stripped: bool,
     namespaces: Arc<BTreeMap<String, Arc<str>>>,
     namespace: Arc<str>,
 }
@@ -26,7 +65,95 @@ enum Item {
 fn local(tag: &str) -> &str {
     tag.rsplit(':').next().unwrap_or(tag)
 }
+fn is_reference(tag: &str) -> bool {
+    tag.ends_with("-REF") || tag.ends_with("-TREF") || tag.ends_with("-IREF")
+}
 impl Node {
+    /// Drops what is ignored from a finished element.
+    fn strip(&mut self, ignore: ArxmlIgnore) {
+        if ignore.uuids {
+            for key in ["UUID", "S", "T"] {
+                self.attrs.remove(key);
+            }
+        }
+        // An element left with nothing but the line breaks around what was
+        // dropped is empty, as if it had never held it.
+        if self.stripped
+            && !self.preserve_space
+            && self.content.iter().all(|c| matches!(c, Item::Text(t) if t.trim().is_empty()))
+            && self.content.iter().any(|c| matches!(c, Item::Text(t) if t.contains('\n')))
+        {
+            self.content.clear();
+        }
+    }
+    /// Adds a finished child element, unless it is ignored.
+    fn adopt(&mut self, mut child: Node, ignore: ArxmlIgnore) {
+        if ignore.admin_data && child.tag == "ADMIN-DATA" {
+            self.stripped = true;
+            return;
+        }
+        child.strip(ignore);
+        self.content.push(Item::Element(child));
+    }
+    fn all_text(&self, out: &mut String) {
+        for c in &self.content {
+            match c {
+                Item::Text(t) if !t.trim().is_empty() => {
+                    if !out.is_empty() {
+                        out.push_str(" ▸ ");
+                    }
+                    out.push_str(t.trim());
+                }
+                Item::Element(n) => n.all_text(out),
+                _ => {}
+            }
+        }
+    }
+    /// What an item of a reference list points to: a reference, or an unnamed
+    /// element around one (`FIBEX-ELEMENT-REF-CONDITIONAL`). Configuration values
+    /// go by the definition they are for, unless that is `whole`.
+    fn target(&self, whole: bool) -> Option<String> {
+        let mut out = String::new();
+        if is_reference(&self.tag) {
+            self.all_text(&mut out);
+            return (!out.is_empty()).then_some(out);
+        }
+        let mut definition = String::new();
+        for c in &self.content {
+            match c {
+                Item::Element(n) if n.tag == "SHORT-NAME" => return None,
+                Item::Element(n) if is_reference(&n.tag) => {
+                    if n.tag == "DEFINITION-REF" {
+                        n.all_text(&mut definition);
+                    }
+                    n.all_text(&mut out);
+                }
+                _ => {}
+            }
+        }
+        let out = if whole || definition.is_empty() { out } else { definition };
+        (!out.is_empty()).then_some(out)
+    }
+    /// The targets of a list of references: elements of one kind that each point
+    /// somewhere else. Lists have a plural name (`…-REFS`, `FIBEX-ELEMENTS`); the
+    /// parts of an instance reference are a path and stay in order, and so do
+    /// lists that name a target twice.
+    fn reference_targets(&self, whole: bool) -> Option<Vec<String>> {
+        if !self.tag.ends_with('S') {
+            return None;
+        }
+        let mut kind = None;
+        let mut targets = Vec::new();
+        for c in &self.content {
+            match c {
+                Item::Element(n) if *kind.get_or_insert(n.tag.as_str()) == n.tag => targets.push(n.target(whole)?),
+                Item::Text(t) if t.trim().is_empty() => {}
+                _ => return None,
+            }
+        }
+        let unique = targets.iter().collect::<BTreeSet<_>>().len() == targets.len();
+        (unique && !targets.is_empty()).then_some(targets)
+    }
     fn text(&mut self, text: String) {
         if let Some(Item::Text(t)) = self.content.last_mut() {
             t.push_str(&text)
@@ -121,7 +248,7 @@ impl Node {
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_owned())
     }
-    fn value(mut self) -> Value {
+    fn value(mut self, ignore: ArxmlIgnore) -> Value {
         if self.attrs.is_empty() && self.content.iter().all(|c| matches!(c, Item::Text(_))) {
             return Value::String(
                 self.content.into_iter().filter_map(|c| if let Item::Text(t) = c { Some(t) } else { None }).collect(),
@@ -136,6 +263,22 @@ impl Node {
         }
         let mixed =
             self.preserve_space || self.content.iter().any(|c| matches!(c,Item::Text(t) if !t.trim().is_empty()));
+        if !mixed
+            && ignore.reference_order
+            && let Some(targets) = self.reference_targets(false).or_else(|| self.reference_targets(true))
+        {
+            let mut by_target = BTreeMap::new();
+            let mut kind = String::new();
+            // One entry too: a list that grows from one to two must keep its form.
+            let items = self.content.into_iter().filter_map(|c| if let Item::Element(n) = c { Some(n) } else { None });
+            for (target, item) in targets.into_iter().zip(items) {
+                kind.clone_from(&item.tag);
+                by_target.insert(format!("→ {target}"), item.value(ignore));
+            }
+            let list = Value::Object(by_target.into_iter().collect());
+            out.insert("@references".into(), element(&kind, list));
+            return Value::Object(out.into_iter().collect());
+        }
         let mut names = BTreeMap::<&str, BTreeSet<String>>::new();
         let mut ambiguous = BTreeSet::new();
         for c in &self.content {
@@ -153,14 +296,14 @@ impl Node {
         drop(names);
         for c in self.content {
             match c {
-                Item::Element(mut n) if !mixed && !ambiguous.contains(n.tag.as_str()) => {
+                Item::Element(n) if !mixed && !ambiguous.contains(n.tag.as_str()) => {
                     let name = n.short_name().expect("unique name");
-                    let tag = std::mem::take(&mut n.tag);
-                    named.entry(tag).or_default().insert(name, n.value());
+                    let tag = n.tag.clone();
+                    named.entry(tag).or_default().insert(name, n.value(ignore));
                 }
-                Item::Element(mut n) => {
-                    let tag = std::mem::take(&mut n.tag);
-                    ordered.push(element(&tag, n.value()));
+                Item::Element(n) => {
+                    let tag = n.tag.clone();
+                    ordered.push(element(&tag, n.value(ignore)));
                 }
                 Item::Text(t) if mixed => ordered.push(json!({"@text":t})),
                 Item::Text(_) => {}
@@ -200,6 +343,10 @@ pub fn is_arxml(text: &str) -> bool {
     }
 }
 pub fn render(text: &str) -> Result<String, String> {
+    render_ignoring(text, ArxmlIgnore::default())
+}
+/// The structure without the details that `ignore` leaves out.
+pub fn render_ignoring(text: &str, ignore: ArxmlIgnore) -> Result<String, String> {
     let mut reader = Reader::from_str(text);
     let mut stack = vec![Node::default()];
     loop {
@@ -216,14 +363,14 @@ pub fn render(text: &str) -> Result<String, String> {
                     return Err("ARXML nesting exceeds 127 levels".into());
                 }
                 let node = Node::start(&e, stack.last().unwrap())?;
-                stack.last_mut().unwrap().content.push(Item::Element(node));
+                stack.last_mut().unwrap().adopt(node, ignore);
             }
             Event::End(_) => {
                 if stack.len() <= 1 {
                     return Err("ARXML: unexpected closing element".into());
                 }
                 let n = stack.pop().unwrap();
-                stack.last_mut().unwrap().content.push(Item::Element(n));
+                stack.last_mut().unwrap().adopt(n, ignore);
             }
             Event::Text(t) => stack.last_mut().unwrap().text(t.xml10_content().into_owned()),
             Event::CData(t) => stack.last_mut().unwrap().text(t.to_string()),
@@ -233,6 +380,7 @@ pub fn render(text: &str) -> Result<String, String> {
                     quick_xml::escape::unescape(&format!("&{name};")).map_err(|e| e.to_string())?.into_owned();
                 stack.last_mut().unwrap().text(decoded);
             }
+            Event::Comment(_) if ignore.comments => stack.last_mut().unwrap().stripped = true,
             Event::Comment(t) => stack.last_mut().unwrap().content.push(Item::Comment(t.to_string())),
             Event::PI(t) => stack.last_mut().unwrap().content.push(Item::Pi(t.as_ref().to_owned())),
             Event::DocType(_) => return Err("ARXML: document type declarations are unsupported".into()),
@@ -259,10 +407,10 @@ pub fn render(text: &str) -> Result<String, String> {
     let mut seen_root = false;
     for item in d.content {
         let entry = match item {
-            Item::Element(mut n) => {
+            Item::Element(n) => {
                 seen_root = true;
-                let tag = std::mem::take(&mut n.tag);
-                root = Some(element(&tag, n.value()));
+                let tag = n.tag.clone();
+                root = Some(element(&tag, n.value(ignore)));
                 continue;
             }
             Item::Comment(t) => json!({"@comment": t}),
@@ -363,5 +511,92 @@ mod tests {
         assert_eq!(render(a).unwrap(), render(&a.replace("xmlns:t", "xmlns:u").replace("t:Thing", "u:Thing")).unwrap());
         assert_ne!(render(a).unwrap(), render(&a.replace("urn:types", "urn:other")).unwrap());
         assert!(render("<AUTOSAR xmlns:a='urn:a' xmlns:b='urn:a' a:x='1' b:x='2'/>").is_err());
+    }
+
+    fn ignoring(set: impl Fn(&mut ArxmlIgnore)) -> ArxmlIgnore {
+        let mut ignore = ArxmlIgnore::default();
+        set(&mut ignore);
+        ignore
+    }
+    #[test]
+    fn each_filter_hides_its_own_detail_and_nothing_else() {
+        let plain = "<AUTOSAR>\n<X>\n<SHORT-NAME>A</SHORT-NAME>\n<VALUE>1</VALUE>\n</X>\n</AUTOSAR>";
+        let changed_value = plain.replace("<VALUE>1", "<VALUE>2");
+        let cases = [
+            (
+                ignoring(|i| i.uuids = true),
+                plain.replace("<X>", "<X UUID=\"u1\" S=\"abc\" T=\"2026-12-23T10:00:00Z\">"),
+            ),
+            (
+                ignoring(|i| i.admin_data = true),
+                plain.replace("<VALUE>", "<ADMIN-DATA><SDGS><SDG GID=\"tool\"/></SDGS></ADMIN-DATA>\n<VALUE>"),
+            ),
+            (ignoring(|i| i.comments = true), plain.replace("<VALUE>1", "<!-- exported by tool --><VALUE>1<!--one-->")),
+        ];
+        for (n, (ignore, noisy)) in cases.iter().enumerate() {
+            assert_ne!(render(plain).unwrap(), render(noisy).unwrap());
+            assert_eq!(render_ignoring(plain, *ignore).unwrap(), render_ignoring(noisy, *ignore).unwrap());
+            assert_ne!(render_ignoring(&changed_value, *ignore).unwrap(), render_ignoring(noisy, *ignore).unwrap());
+            for (_, other) in cases.iter().enumerate().filter(|(m, _)| *m != n).map(|(_, c)| c) {
+                assert_ne!(render_ignoring(plain, *ignore).unwrap(), render_ignoring(other, *ignore).unwrap());
+            }
+        }
+        // Without admin data an element that held nothing else is as empty as one that never had any.
+        let empty = "<AUTOSAR><Y></Y></AUTOSAR>";
+        let admin = "<AUTOSAR><Y>\n  <ADMIN-DATA/>\n</Y></AUTOSAR>";
+        let ignore = ignoring(|i| i.admin_data = true);
+        assert_eq!(render_ignoring(empty, ignore).unwrap(), render_ignoring(admin, ignore).unwrap());
+        // A value of white space only is left alone where nothing was left out of it.
+        let (blank, none) = ("<AUTOSAR><VALUE>\n</VALUE></AUTOSAR>", "<AUTOSAR><VALUE/></AUTOSAR>");
+        let all = ArxmlIgnore { uuids: true, admin_data: true, comments: true, reference_order: true };
+        for ignore in cases.iter().map(|(ignore, _)| *ignore).chain([all]) {
+            assert_ne!(render_ignoring(blank, ignore).unwrap(), render_ignoring(none, ignore).unwrap(), "{ignore:?}");
+        }
+        // Other attributes stay.
+        let ignore = ignoring(|i| i.uuids = true);
+        assert!(render_ignoring("<AUTOSAR><Y DEST=\"T\" UUID=\"u\"/></AUTOSAR>", ignore).unwrap().contains("DEST"));
+    }
+    #[test]
+    fn reference_lists_match_by_target() {
+        let ignore = ignoring(|i| i.reference_order = true);
+        let same = |a: &str, b: &str| render_ignoring(a, ignore).unwrap() == render_ignoring(b, ignore).unwrap();
+        let list = |items: &[&str]| {
+            let items: String = items
+                .iter()
+                .map(|t| format!("<FIBEX-ELEMENT-REF-CONDITIONAL><FIBEX-ELEMENT-REF DEST=\"I-PDU\">{t}</FIBEX-ELEMENT-REF></FIBEX-ELEMENT-REF-CONDITIONAL>"))
+                .collect();
+            format!("<AUTOSAR><FIBEX-ELEMENTS>{items}</FIBEX-ELEMENTS></AUTOSAR>")
+        };
+        assert_ne!(render(&list(&["/P/A", "/P/B"])).unwrap(), render(&list(&["/P/B", "/P/A"])).unwrap());
+        assert!(same(&list(&["/P/A", "/P/B"]), &list(&["/P/B", "/P/A"])));
+        assert!(!same(&list(&["/P/A", "/P/B"]), &list(&["/P/A", "/P/C"])));
+        assert!(!same(&list(&["/P/A", "/P/B"]), &list(&["/P/A"])));
+        // Naming a target twice is content; the list keeps its order.
+        assert!(!same(&list(&["/P/A", "/P/A", "/P/B"]), &list(&["/P/A", "/P/B"])));
+        // Plain references, with what they carry.
+        let refs = |x: &str| format!("<AUTOSAR><PORT-REFS>{x}</PORT-REFS></AUTOSAR>");
+        let (a, b) = ("<PORT-REF DEST=\"P\">/A</PORT-REF>", "<PORT-REF DEST=\"P\">/B</PORT-REF>");
+        assert!(same(&refs(&format!("{a}{b}")), &refs(&format!("{b}{a}"))));
+        assert!(!same(&refs(&format!("{a}{b}")), &refs(&format!("{b}{}", a.replace("\"P\"", "\"R\"")))));
+        // The path of an instance reference is not a list, nor are other values.
+        for tag in ["TARGET-IREF", "VALUES"] {
+            let doc = |x: &str, y: &str| {
+                let item = if tag == "VALUES" { "V" } else { "CONTEXT-REF" };
+                format!("<AUTOSAR><{tag}><{item}>{x}</{item}><{item}>{y}</{item}></{tag}></AUTOSAR>")
+            };
+            assert!(!same(&doc("/A", "/B"), &doc("/B", "/A")), "{tag}");
+        }
+        // Configuration values go by definition, so a changed one keeps its place.
+        let value = |def: &str, v: &str| {
+            format!(
+                "<ECUC-REFERENCE-VALUE><DEFINITION-REF>{def}</DEFINITION-REF><VALUE-REF>{v}</VALUE-REF></ECUC-REFERENCE-VALUE>"
+            )
+        };
+        let values = |x: String| format!("<AUTOSAR><REFERENCE-VALUES>{x}</REFERENCE-VALUES></AUTOSAR>");
+        let text = render_ignoring(&values(value("/D/A", "/X") + &value("/D/B", "/Y")), ignore).unwrap();
+        assert!(text.contains("\"→ /D/A\": {"), "{text}");
+        // Several values of one definition go by definition and value.
+        let (x, y) = (value("/D/A", "/X"), value("/D/A", "/Y"));
+        assert!(same(&values(format!("{x}{y}")), &values(format!("{y}{x}"))));
     }
 }

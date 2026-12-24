@@ -23,6 +23,7 @@ mod dotnet;
 mod dwarf;
 mod ecuc;
 mod email;
+pub mod firmware;
 pub mod flatbuffers;
 mod ftl;
 pub mod gguf;
@@ -59,6 +60,7 @@ mod xpand;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub use arxml::ArxmlIgnore;
 pub use image_diff::{ImageDiff, ImageSide, image_diff};
 
 use crate::text;
@@ -77,6 +79,8 @@ pub enum View {
     Executable,
     /// Intel HEX and Motorola S-record files decoded into an address-aligned byte map.
     Firmware,
+    /// A firmware image divided among the symbols of its ELF, map or A2L file.
+    FirmwareSymbols,
     /// XML re-indented, one element per line.
     PrettyXml,
     /// AUTOSAR tree matched by parent-scoped SHORT-NAME, read-only.
@@ -197,6 +201,7 @@ impl View {
             View::Diagram => "Diagram",
             View::Executable => "Executable summary",
             View::Firmware => "Firmware address map",
+            View::FirmwareSymbols => "Firmware by symbol",
             View::ArxmlStructure => "AUTOSAR structure",
             View::PrettyXml => "Pretty-printed XML",
             View::PrettyJson => "Pretty-printed JSON",
@@ -634,6 +639,9 @@ pub fn render(view: View, name: &str, data: &[u8]) -> Result<String> {
         View::FlatbufferData => {
             Err(Error::Unsupported("FlatBuffers data needs a matching .fbs or .bfbs schema".into()))
         }
+        View::FirmwareSymbols => {
+            Err(Error::Unsupported("the firmware by symbol needs the .elf, .map or .a2l of the build".into()))
+        }
         View::ScoreConfiguration => score::configuration(name, data),
         View::Definitions => definitions::outline(name, data),
         View::Text => Ok(text::decode(data).text),
@@ -721,22 +729,64 @@ pub fn render(view: View, name: &str, data: &[u8]) -> Result<String> {
     }
 }
 
-/// Source-aware views can discover FlatBuffers schemas in the same filesystem,
-/// archive or Git revision as the compared file.
+/// Source-aware views can discover FlatBuffers schemas and firmware symbols in the
+/// same filesystem, archive or Git revision as the compared file. `companion` is
+/// such a file on disk, selected instead: the schema of a buffer, or the symbols of
+/// a firmware image.
 pub fn views_for_source(
     source: &crate::source::Source,
     rel: &str,
     name: &str,
     data: &[u8],
-    schema: Option<&str>,
+    companion: Option<&str>,
 ) -> Vec<View> {
     let mut views = views_for(name, data);
-    if schema.is_some() || flatbuffers::has_schema(source, rel) {
+    if views.contains(&View::Firmware) {
+        if companion.is_some() || firmware::has_symbols(source, rel) {
+            views.insert(0, View::FirmwareSymbols);
+        } else {
+            // Offered, so that a file with symbols can be selected.
+            views.push(View::FirmwareSymbols);
+        }
+        return views;
+    }
+    if companion.is_some() || flatbuffers::has_schema(source, rel) {
         views.insert(0, View::FlatbufferData);
     } else if flatbuffers::is_candidate(name) {
         views.push(View::FlatbufferData);
     }
     views
+}
+
+/// The views two files share, and the name each is read by. Files compared directly
+/// (`rel` is empty) can have different formats (`ecu.hex` and `ecu.s19`), so each
+/// goes by its own name; where that finds nothing better than text, as for
+/// `x.json` and `x.json.bak`, both go by `name`. A `companion` selected for one
+/// side asks for the view that reads it on both.
+pub fn shared_views(
+    sources: [&crate::source::Source; 2],
+    rel: &str,
+    name: &str,
+    data: [&[u8]; 2],
+    companions: [Option<&str>; 2],
+) -> (Vec<View>, [String; 2]) {
+    let selected = companions[0].or(companions[1]);
+    let shared = |names: &[String; 2]| -> Vec<View> {
+        let [l, r] = [0, 1].map(|i| views_for_source(sources[i], rel, &names[i], data[i], selected));
+        l.into_iter().filter(|v| r.contains(v)).collect()
+    };
+    let given = [name.to_string(), name.to_string()];
+    let own = sources.map(|s| match rel.is_empty() && !s.root.is_empty() {
+        true => crate::vfs::split_parent(&s.root).1.to_string(),
+        false => name.to_string(),
+    });
+    if own != given {
+        let views = shared(&own);
+        if !matches!(views.first(), None | Some(View::Text | View::Hex)) {
+            return (views, own);
+        }
+    }
+    (shared(&given), given)
 }
 
 pub fn render_source(
@@ -745,9 +795,22 @@ pub fn render_source(
     rel: &str,
     name: &str,
     data: &[u8],
-    schema: Option<&str>,
+    companion: Option<&str>,
+    arxml: ArxmlIgnore,
 ) -> Result<String> {
-    if view == View::FlatbufferData { flatbuffers::data(source, rel, data, schema) } else { render(view, name, data) }
+    match view {
+        View::FlatbufferData => flatbuffers::data(source, rel, data, companion),
+        View::FirmwareSymbols => firmware::by_symbol(source, rel, data, companion),
+        _ => render_ignoring(view, name, data, arxml),
+    }
+}
+
+/// [`render`] without the details of ARXML files that `arxml` leaves out.
+fn render_ignoring(view: View, name: &str, data: &[u8], arxml: ArxmlIgnore) -> Result<String> {
+    match view {
+        View::ArxmlStructure => arxml::render_ignoring(&text::decode(data).text, arxml).map_err(Error::Unsupported),
+        _ => render(view, name, data),
+    }
 }
 
 /// Two files are ≈ similar: the view where they look the same, why, and the
@@ -762,13 +825,16 @@ pub struct Similar {
 /// Views of both sides rendered while answering one question, so that none is
 /// rendered twice: documents are slow to convert.
 #[derive(Default)]
-struct Renders(HashMap<View, (Option<String>, Option<String>)>);
+struct Renders {
+    done: HashMap<View, (Option<String>, Option<String>)>,
+    arxml: ArxmlIgnore,
+}
 
 impl Renders {
     /// Whether both sides render, and render the same.
     fn equal(&mut self, view: View, name: &str, left: &[u8], right: &[u8]) -> Option<bool> {
-        let (a, b) =
-            self.0.entry(view).or_insert_with(|| (render(view, name, left).ok(), render(view, name, right).ok()));
+        let render = |data| render_ignoring(view, name, data, self.arxml).ok();
+        let (a, b) = self.done.entry(view).or_insert_with(|| (render(left), render(right)));
         Some(a.as_ref()? == b.as_ref()?)
     }
 }
@@ -776,13 +842,13 @@ impl Renders {
 /// For files that differ in bytes but are ≈ similar: the first of `views` in which
 /// they look the same, and why they are similar. A file opened from a folder
 /// compare is shown in that view, so ≈ does not open on a page of differences.
-pub fn similar_view(name: &str, left: &[u8], right: &[u8], views: &[View]) -> Option<Similar> {
+pub fn similar_view(name: &str, left: &[u8], right: &[u8], views: &[View], arxml: ArxmlIgnore) -> Option<Similar> {
     const MAX: usize = 64 * 1024 * 1024;
     // The size first: comparing large files byte for byte is what this avoids.
     if left.len().max(right.len()) > MAX || left == right {
         return None;
     }
-    let mut renders = Renders::default();
+    let mut renders = Renders { arxml, ..Default::default() };
     let reason = content_equal_with(name, left, right, &mut renders)?;
     if views.first() == Some(&View::Image) {
         return Some(Similar { view: View::Image, reason, texts: None });
@@ -791,7 +857,7 @@ pub fn similar_view(name: &str, left: &[u8], right: &[u8], views: &[View]) -> Op
         .iter()
         .filter(|v| !matches!(v, View::Text | View::Hex | View::Image))
         .find(|&&v| renders.equal(v, name, left, right) == Some(true))?;
-    let texts = match renders.0.remove(&view) {
+    let texts = match renders.done.remove(&view) {
         Some((Some(a), Some(b))) => Some((a, b)),
         _ => None,
     };
@@ -812,10 +878,10 @@ pub fn canonical_text(view: View, edited: &str) -> std::result::Result<String, S
     }
 }
 
-/// Whether the view's text is a tree whose lines are matched by name rather
-/// than by text (see [`crate::textdiff::DiffOptions::keyed`]).
+/// Whether the view's text is a tree, or rows that name what they belong to, whose
+/// lines are matched by name rather than by text (see [`crate::textdiff::DiffOptions::keyed`]).
 pub fn keyed_view(view: View) -> bool {
-    matches!(view, View::EcucValues | View::ArxmlStructure)
+    matches!(view, View::EcucValues | View::ArxmlStructure | View::FirmwareSymbols)
 }
 
 /// The bytes of `original` with the edited text of `view` applied, in the
@@ -967,7 +1033,12 @@ pub fn sniffs_content_rule(name: &str, head: &[u8]) -> bool {
 /// class. The reason to show when they do; `None` when they differ or the format
 /// has no such notion.
 pub fn content_equal(name: &str, left: &[u8], right: &[u8]) -> Option<&'static str> {
-    content_equal_with(name, left, right, &mut Renders::default())
+    content_equal_ignoring(name, left, right, ArxmlIgnore::default())
+}
+
+/// [`content_equal`], where the details of ARXML files that `arxml` leaves out do not count.
+pub fn content_equal_ignoring(name: &str, left: &[u8], right: &[u8], arxml: ArxmlIgnore) -> Option<&'static str> {
+    content_equal_with(name, left, right, &mut Renders { arxml, ..Default::default() })
 }
 
 fn content_equal_with(name: &str, left: &[u8], right: &[u8], renders: &mut Renders) -> Option<&'static str> {
@@ -1123,7 +1194,12 @@ fn content_equal_with(name: &str, left: &[u8], right: &[u8], renders: &mut Rende
             if left.len().max(right.len()) > MAX_SOURCE_COMPARE {
                 return None;
             }
-            return renders.equal(View::ArxmlStructure, name, left, right)?.then_some("AUTOSAR structure matches");
+            let reason = if renders.arxml.any() {
+                "AUTOSAR structure matches, apart from what the ARXML options ignore"
+            } else {
+                "AUTOSAR structure matches"
+            };
+            return renders.equal(View::ArxmlStructure, name, left, right)?.then_some(reason);
         }
         Kind::NeedsJson => {
             return needs::same_needs_json(left, right)?
@@ -1214,11 +1290,14 @@ mod tests {
             assert!(content_equal(name, odx, odx_changed).is_none());
         }
         assert_eq!(
-            similar_view("engine.odx", odx, odx_format, &views_for("engine.odx", odx)).unwrap().view,
+            similar_view("engine.odx", odx, odx_format, &views_for("engine.odx", odx), ArxmlIgnore::default())
+                .unwrap()
+                .view,
             View::Diagnostics
         );
         // The texts made while finding the view come along, so it is not rendered again.
-        let similar = similar_view("engine.odx", odx, odx_format, &views_for("engine.odx", odx)).unwrap();
+        let similar =
+            similar_view("engine.odx", odx, odx_format, &views_for("engine.odx", odx), ArxmlIgnore::default()).unwrap();
         let (l, r) = similar.texts.unwrap();
         assert_eq!(
             (l.as_str(), r.as_str()),

@@ -159,7 +159,7 @@ fn flatbuffers_sidecars_work_in_folders_archives_and_git_revisions() {
     let views = parallax_core::convert::views_for_source(&source, "", "config.bin", &data, None);
     assert_eq!(views[0], parallax_core::convert::View::FlatbufferData);
     assert!(
-        parallax_core::convert::render_source(views[0], &source, "", "config.bin", &data, None)
+        parallax_core::convert::render_source(views[0], &source, "", "config.bin", &data, None, Default::default())
             .unwrap()
             .contains("9007199254740993")
     );

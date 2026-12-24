@@ -1,0 +1,29 @@
+ASAP2_VERSION 1 71
+/begin PROJECT Ecu "Example ECU"
+  /begin MODULE Ecu "Calibration"
+    /begin CHARACTERISTIC K_IdleSpeed "Idle speed"
+      VALUE @K_IdleSpeed@ RL_VALUE 0 NO_COMPU_METHOD 0 8000
+    /end CHARACTERISTIC
+    /begin CHARACTERISTIC KL_IgnitionAdvance "Ignition advance by speed"
+      CURVE @KL_IgnitionAdvance@ RL_VALUE 0 NO_COMPU_METHOD 0 255
+      /begin AXIS_DESCR FIX_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 8 0 7
+        FIX_AXIS_PAR_DIST 0 1 8
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+    /begin CHARACTERISTIC KF_FuelMap "Fuel by speed and load"
+      MAP @KF_FuelMap@ RL_MAP 0 NO_COMPU_METHOD 0 255
+      /begin AXIS_DESCR FIX_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 8 0 7
+        FIX_AXIS_PAR_DIST 0 1 8
+      /end AXIS_DESCR
+      /begin AXIS_DESCR FIX_AXIS NO_INPUT_QUANTITY NO_COMPU_METHOD 4 0 3
+        FIX_AXIS_PAR_DIST 0 1 4
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+    /begin RECORD_LAYOUT RL_VALUE
+      FNC_VALUES 1 UWORD COLUMN_DIR DIRECT
+    /end RECORD_LAYOUT
+    /begin RECORD_LAYOUT RL_MAP
+      FNC_VALUES 1 UBYTE ROW_DIR DIRECT
+    /end RECORD_LAYOUT
+  /end MODULE
+/end PROJECT

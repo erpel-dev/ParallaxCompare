@@ -121,6 +121,160 @@ pub fn same_objects(left: &str, right: &str) -> Option<bool> {
     Some(l == r?)
 }
 
+/// A calibration object with its place in the ECU's memory.
+pub struct Placed {
+    pub name: String,
+    /// `VALUE`, `CURVE`, `MAP`, `VAL_BLK`, `ASCII` …, `AXIS_PTS` or `BLOB`.
+    pub kind: String,
+    pub address: u64,
+    pub size: u64,
+}
+
+/// One entry of a record layout that takes space.
+struct Component {
+    position: u64,
+    size: u64,
+    /// What it holds: the values, the points of an axis, or a single number.
+    counts: Counts,
+}
+
+enum Counts {
+    Values,
+    Axis(usize),
+    One,
+}
+
+fn int(t: &Tok) -> Option<u64> {
+    let (Tok::Word(w) | Tok::Str(w)) = t else { return None };
+    match w.strip_prefix("0x").or_else(|| w.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => w.parse().ok(),
+    }
+}
+
+fn type_size(t: &Tok) -> Option<u64> {
+    let Tok::Word(w) = t else { return None };
+    Some(match *w {
+        "UBYTE" | "SBYTE" | "BYTE" => 1,
+        "UWORD" | "SWORD" | "WORD" | "FLOAT16_IEEE" => 2,
+        "ULONG" | "SLONG" | "LONG" | "FLOAT32_IEEE" => 4,
+        "A_UINT64" | "A_INT64" | "FLOAT64_IEEE" => 8,
+        _ => return None,
+    })
+}
+
+/// The calibration objects of an A2L and how much memory each takes by its record
+/// layout, with natural alignment. Also the number of objects whose layout does
+/// not tell their size. Measurements are left out: they are in RAM.
+pub fn placed(text: &str) -> Result<(Vec<Placed>, usize)> {
+    const AXES: [&str; 5] = ["X", "Y", "Z", "4", "5"];
+    struct Object {
+        name: String,
+        kind: String,
+        address: u64,
+        layout: String,
+        values: u64,
+        axes: Vec<u64>,
+        fixed: Option<u64>,
+    }
+    let mut layouts: std::collections::HashMap<(usize, String), Option<Vec<Component>>> = Default::default();
+    let mut objects = Vec::new();
+    let arg = |node: &Node, i: usize| node.args.get(i).map(|t| tok_text(t, false).into_owned()).unwrap_or_default();
+    walk(text, &mut |module, node| match node.kind {
+        "RECORD_LAYOUT" => {
+            let mut parts = Some(Vec::new());
+            for item in &node.items {
+                let Item::Line(key, args) = item else { continue };
+                // Alignment settings and addresses modes take no space of their own.
+                if key.starts_with("ALIGNMENT_") || key.starts_with("STATIC_") {
+                    continue;
+                }
+                let axis = AXES.iter().position(|a| key.strip_suffix(a).is_some_and(|k| k.ends_with('_')));
+                let counts = match (*key, axis) {
+                    ("FNC_VALUES", _) => Counts::Values,
+                    (k, Some(a)) if k.starts_with("AXIS_PTS_") => Counts::Axis(a),
+                    // Fixed axis points and what only some tools write are not in the size.
+                    (k, _) if k.starts_with("FIX_NO_AXIS_PTS_") => continue,
+                    (k, _) if k.starts_with("AXIS_RESCALE_") => {
+                        parts = None;
+                        break;
+                    }
+                    _ => Counts::One,
+                };
+                let size = match (*key, args.get(1)) {
+                    ("RESERVED", Some(Tok::Word("BYTE"))) => Some(1),
+                    ("RESERVED", Some(Tok::Word("WORD"))) => Some(2),
+                    ("RESERVED", Some(Tok::Word("LONG"))) => Some(4),
+                    (_, Some(t)) => type_size(t),
+                    _ => None,
+                };
+                match (args.first().and_then(int), size, parts.as_mut()) {
+                    (Some(position), Some(size), Some(p)) => p.push(Component { position, size, counts }),
+                    _ => {
+                        parts = None;
+                        break;
+                    }
+                }
+            }
+            layouts.insert((module, node.name()), parts.filter(|p| !p.is_empty()));
+        }
+        "CHARACTERISTIC" | "AXIS_PTS" | "BLOB" => {
+            let (at, layout, kind) = match node.kind {
+                "CHARACTERISTIC" => (3, arg(&node, 4), arg(&node, 2)),
+                "AXIS_PTS" => (2, arg(&node, 4), "AXIS_PTS".to_string()),
+                _ => (2, String::new(), "BLOB".to_string()),
+            };
+            let Some(address) = node.args.get(at).and_then(int) else { return };
+            let axes: Vec<u64> = match node.kind {
+                "AXIS_PTS" => node.args.get(7).and_then(int).into_iter().collect(),
+                _ => node
+                    .items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Item::Block(b) if b.kind == "AXIS_DESCR" => b.args.get(3).and_then(int),
+                        _ => None,
+                    })
+                    .collect(),
+            };
+            let size_of = |key: &str| {
+                node.items.iter().find_map(|i| match i {
+                    Item::Line(k, args) if *k == key => {
+                        Some(args.iter().filter_map(int).map(|n| n.max(1)).fold(1u64, u64::saturating_mul))
+                    }
+                    _ => None,
+                })
+            };
+            let values = size_of("NUMBER")
+                .or_else(|| size_of("MATRIX_DIM"))
+                .unwrap_or_else(|| axes.iter().fold(1, |a: u64, b| a.saturating_mul(*b)));
+            let fixed = if node.kind == "BLOB" { node.args.get(3).and_then(int) } else { None };
+            objects.push((module, Object { name: node.name(), kind, address, layout, values, axes, fixed }));
+        }
+        _ => {}
+    })?;
+    let mut unknown = 0;
+    let mut out = Vec::with_capacity(objects.len());
+    for (module, o) in objects {
+        let size = o.fixed.or_else(|| {
+            let mut parts: Vec<&Component> = layouts.get(&(module, o.layout.clone()))?.as_ref()?.iter().collect();
+            parts.sort_by_key(|p| p.position);
+            parts.iter().try_fold(0u64, |at, p| {
+                let count = match p.counts {
+                    Counts::Values => o.values,
+                    Counts::Axis(a) => *o.axes.get(a)?,
+                    Counts::One => 1,
+                };
+                at.checked_next_multiple_of(p.size)?.checked_add(p.size.checked_mul(count)?)
+            })
+        });
+        match size {
+            Some(size) if size > 0 => out.push(Placed { name: o.name, kind: o.kind, address: o.address, size }),
+            _ => unknown += 1,
+        }
+    }
+    Ok((out, unknown))
+}
+
 fn render_batch<'a>(batch: &mut Vec<(usize, Node<'a>)>, objs: &mut Vec<Rendered<'a>>) {
     objs.par_extend(batch.par_drain(..).map(|(module, node)| Rendered {
         module,
