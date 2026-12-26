@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { LineEditor } from "./lineEditor.svelte";
   import { Feedback } from "./feedback.svelte";
   import { onDestroy, onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
@@ -138,14 +139,22 @@
   let activeSide = $state<0 | 1>(1);
   let menu = $state<{ x: number; y: number; items: MenuItem[]; context: MenuContext } | null>(null);
   /** The line being typed in: its row, and its line number (null in a filler row). */
-  let editing = $state<{ side: 0 | 1; row: number; line: number | null } | null>(null);
-  let draft = $state("");
-  let original = $state("");
-  let input = $state<HTMLInputElement>();
-  /** The editor opened last has its input focused, with the caret set. */
-  let inputReady = false;
-  /** After an edit, the caret waits for its row to be loaded. */
-  let caretWanted: { side: 0 | 1; line: number; col: number; hint: number } | null = null;
+  type Line = { side: 0 | 1; row: number; line: number | null; text: string };
+  /** Where the caret goes: a line, looked for around the row `hint`. */
+  type Caret = { side: 0 | 1; line: number; col: number; hint: number };
+  /** The line editor, and the keys typed ahead of it. */
+  const editor = new LineEditor<Line, Caret, EditInfo>({
+    find: findCaret,
+    openAt: (row, to) => openEditor(to.side, row, to.col),
+    reveal: (line) => reveal(line.row),
+    focus: keepFocus,
+    leave: () => commit(editor.draft, null),
+    key: (e, typing) => (typing ? editKey(e) : onKey(e)),
+    paste: (text, typing) => {
+      if (typing) pasteText(text);
+      else if (text && selected !== null && editable[activeSide]) replaceLines(text, anchor !== null);
+    },
+  });
   /** File changed on disk while it has unsaved edits. */
   let changedOnDisk = $state(false);
   /** Per side: why the edits would make the file malformed (XML, JSON …). */
@@ -155,11 +164,6 @@
   let applied: Promise<void> = Promise.resolve();
   /** Edits sent and not answered yet. */
   let unanswered = $state(0);
-  /** An edit that moves the caret is on its way; the editor waits for where it goes. */
-  let awaiting = $state(false);
-  /** Keys and pastes held back while the editor waits, typed once it is back (see `replay`). */
-  let ahead = $state.raw<Ahead[]>([]);
-  type Ahead = { key: string; shift: boolean; ctrl: boolean; meta: boolean } | { paste: string };
   /** Counts the loads, so that an answer overtaken by a newer load is closed unseen. */
   let loads = 0;
   let destroyed = false;
@@ -402,14 +406,14 @@
   });
 
   async function setRowFilter(id: RowFilter) {
-    if (!info || loading || awaiting) return;
+    if (!info || loading || editor.state.name === "sending") return;
     feedback.show(null);
     const diff = info.id;
-    if (editing && draft !== original) commit(draft, null);
+    if (editor.changed) commit(editor.draft, null);
     await queue;
     await applied;
     if (info?.id !== diff || destroyed) return;
-    editing = null;
+    editor.close();
     menu = null;
     rowFilter = id;
     opened = [];
@@ -530,7 +534,7 @@
   });
   /** Unsaved work: changed sides, but also the line being typed, edits on their way and held-back keys. */
   const anyDirty = $derived(
-    dirty[0] || dirty[1] || (editing !== null && draft !== original) || unanswered > 0 || ahead.length > 0,
+    dirty[0] || dirty[1] || editor.unsaved || unanswered > 0,
   );
   /** Section index by its first row, for the copy arrows. */
   /**
@@ -691,9 +695,7 @@
       view = info.view;
       dirty = [false, false];
       canUndo = canRedo = false;
-      editing = null;
-      caretWanted = null;
-      ahead = [];
+      editor.reset();
       anchor = null;
       if (!sameView) opened = [];
       if (!sameView || (selected !== null && selected >= info.rows)) selected = null;
@@ -745,7 +747,7 @@
       loaded.add(chunk);
       if (loaded.size > KEEP_CHUNKS) evict();
       cacheVersion++;
-      placeCaret();
+      editor.place();
     } catch (e) {
       failed = true;
       pending.delete(chunk);
@@ -773,8 +775,8 @@
   /** The chunks to load, most needed first: those on screen, then their neighbours. */
   function wantedChunks(): number[] {
     const list: number[] = [];
-    if (caretWanted) {
-      const c = Math.floor(caretWanted.hint / CHUNK);
+    if (editor.state.name === "placing") {
+      const c = Math.floor(editor.state.target.hint / CHUNK);
       list.push(c);
       if ((c + 1) * CHUNK < total) list.push(c + 1);
       if (c > 0) list.push(c - 1);
@@ -900,28 +902,19 @@
   }
 
   /**
-   * Sends an edit after which typing goes on where it puts the caret (Enter, a
-   * pasted block, joining lines). Until the editor is there, keys are held back
-   * rather than typed into the line edited before.
+   * Sends an edit after which typing goes on where `next` says (Enter, a pasted
+   * block, joining lines), by default where the edit puts the caret.
    */
-  function caretEdit(task: () => Promise<EditInfo>, then?: (e: EditInfo | undefined) => void) {
-    awaiting = true;
-    enqueue(task)
-      .then(async (e) => {
-        await applyEdit(e);
-        then?.(e);
-      })
-      .finally(() => {
-        awaiting = false;
-        tick().then(replay);
-      });
-  }
-
-  /** Closes the line editor until `caretWanted` opens it again; the view keeps the keys meanwhile. */
-  function detachEditor() {
-    const focused = !!input && document.activeElement === input;
-    editing = null;
-    if (focused) keepFocus();
+  function caretEdit(side: 0 | 1, task: () => Promise<EditInfo>, next?: (e: EditInfo) => Caret | null, leave = false) {
+    const byEdit = (e: EditInfo): Caret | null => e.caret && { side, line: e.caret.line, col: e.caret.col, hint: e.caret.row };
+    const id = editor.send(next ?? byEdit, leave);
+    enqueue(task).then(async (e) => {
+      await applyEdit(e, id);
+      // Overtaken by a later edit: the caret goes into the rows that one shows.
+      await applied;
+      editor.settle(id, e);
+      editor.place();
+    });
   }
 
   /** Edits whose rows are still being fetched; only the latest is shown. */
@@ -930,13 +923,14 @@
   /**
    * Shows the result of an edit. The rows on screen are fetched first and swapped
    * in together with the new layout, so the view never shows empty rows meanwhile.
+   * `sent`: the line editor waits for this edit.
    */
-  function applyEdit(e: EditInfo | undefined): Promise<void> {
-    applied = showEdit(e);
+  function applyEdit(e: EditInfo | undefined, sent?: number): Promise<void> {
+    applied = showEdit(e, sent);
     return applied;
   }
 
-  async function showEdit(e: EditInfo | undefined) {
+  async function showEdit(e: EditInfo | undefined, sent?: number) {
     if (!e || !info) return;
     showAllRows();
     menu = null;
@@ -976,10 +970,9 @@
       selected = e.focusRow;
       reveal(e.focusRow);
     }
-    if (e.caret && editing) {
-      caretWanted = { side: editing.side, line: e.caret.line, col: e.caret.col, hint: e.caret.row };
-      detachEditor();
-      reveal(e.caret.row);
+    if (sent !== undefined) {
+      editor.settle(sent, e);
+      if (editor.state.name === "placing") reveal(editor.state.target.hint);
     }
     if (fetched) {
       cache = new Map();
@@ -989,38 +982,24 @@
       generation++;
       cacheVersion++;
       ensureLoaded();
-      placeCaret();
+      editor.place();
     } else {
       resetRows();
     }
     if (findOpen && findQuery) runSearch(true);
   }
 
-  /** Opens the line editor on a row once the row with the wanted line is loaded. */
-  function placeCaret() {
-    const want = caretWanted;
-    if (!want) return;
+  /** The row of the line the caret goes to, once it is loaded; null when it is not there. */
+  function findCaret(want: Caret): number | null | undefined {
     for (let d = 0; d < 400; d++) {
       for (const i of d ? [want.hint + d, want.hint - d] : [want.hint]) {
-        const row = cache.get(i);
-        const line = row && (want.side === 0 ? row.l : row.r);
-        if (line?.n === want.line) {
-          caretWanted = null;
-          openEditor(want.side, i, want.col);
-          // Also when the editor could not open: the held keys then go to the view.
-          tick().then(replay);
-          return;
-        }
+        if (lineOf(want.side, cache.get(i))?.n === want.line) return i;
       }
     }
-    // Not near where it was expected, with the rows around loaded: the editor stays
-    // closed, rather than holding back the keys for good.
+    // Not near where it was expected, with the rows around loaded.
     const c = Math.floor(want.hint / CHUNK);
     const near = [c - 1, c, c + 1].filter((k) => k >= 0 && k * CHUNK < total);
-    if (near.every((k) => loaded.has(k))) {
-      caretWanted = null;
-      tick().then(replay);
-    }
+    return near.every((k) => loaded.has(k)) ? null : undefined;
   }
 
   function lineOf(side: 0 | 1, row: RowView | undefined): LineView | null | undefined {
@@ -1041,20 +1020,7 @@
     showAllRows();
     activeSide = side;
     selected = index;
-    editing = { side, row: index, line: line ? line.n : null };
-    draft = original = line?.t ?? "";
-    let at = Math.min(col ?? draft.length, draft.length);
-    if (insert) {
-      draft = draft.slice(0, at) + insert + draft.slice(at);
-      at += insert.length;
-    }
-    inputReady = false;
-    tick().then(() => {
-      input?.focus();
-      input?.setSelectionRange(at, at);
-      inputReady = true;
-      replay();
-    });
+    editor.open({ side, row: index, line: line ? line.n : null, text: line?.t ?? "" }, col, insert);
   }
 
   /** The UTF-16 column under the mouse in a code cell. */
@@ -1077,44 +1043,44 @@
     // The row's own click would take the focus back to the view.
     e.stopPropagation();
     // An edit is on its way and moves rows: the click would land on the wrong line.
-    if (waiting()) return;
+    if (editor.busy) return;
     anchor = null;
     const col = columnAt(e, e.currentTarget as HTMLElement);
     const line = lineOf(side, cache.get(index));
-    if (editing && draft !== original && line) {
+    if (editor.changed && line) {
       // The line being edited is sent first, which can move rows; the caret then
       // goes to the clicked line by its number.
-      const want = { side, line: line.n, col: col ?? END, hint: index };
-      commit(draft, null, () => {
-        caretWanted = want;
-        placeCaret();
-      });
+      commit(editor.draft, null, () => ({ side, line: line.n, col: col ?? END, hint: index }));
       return;
     }
-    editing = null;
     openEditor(side, index, col);
   }
 
-  /** Sends the typed line; `text` may hold line breaks, `caret` where typing goes on. */
-  function commit(text: string, caret: number | null, then?: (e: EditInfo | undefined) => void) {
-    const ed = editing;
+  /**
+   * Sends the typed line; `text` may hold line breaks, `caret` where typing goes on
+   * in it. Without one the line is left; with `next` the caret then goes to another.
+   */
+  function commit(text: string, caret: number | null, next?: (e: EditInfo) => Caret | null) {
+    const ed = editor.openLine;
     if (!ed || !info) return;
     const id = info.id;
     const side = SIDE_NAMES[ed.side];
-    if (caret === null) detachEditor();
-    if (text === original && caret === null) return;
     const task = () =>
       ed.line === null
         ? api.insertLine(id, side, ed.row, text)
         : api.editText(id, side, { line: ed.line, col: 0 }, { line: ed.line, col: END }, text, caret);
-    if (caret === null && !then) enqueue(task).then(applyEdit);
-    else caretEdit(task, then);
+    if (caret !== null || next) {
+      caretEdit(ed.side, task, next, caret === null);
+      return;
+    }
+    editor.close();
+    if (text !== ed.text) enqueue(task).then((e) => applyEdit(e));
   }
 
   function editKey(e: KeyboardEvent) {
-    const ed = editing;
-    if (!ed || !info || !input || holdKey(e)) return;
-    const [a, b] = [input.selectionStart ?? 0, input.selectionEnd ?? 0];
+    if (editor.hold(e) || editor.state.name !== "typing" || !info) return;
+    const ed = editor.state.line;
+    const { text: draft, from: a, to: b } = editor.typed;
     const id = info.id;
     const side = SIDE_NAMES[ed.side];
     const mod = e.ctrlKey || e.metaKey;
@@ -1134,20 +1100,19 @@
     } else if (e.key === "Backspace" && a === 0 && b === 0 && ed.line !== null && ed.line > 0) {
       // Joins the line to the one above.
       const line = ed.line;
-      caretEdit(() => api.editText(id, side, { line: line - 1, col: END }, { line, col: END }, draft, 0));
+      caretEdit(ed.side, () => api.editText(id, side, { line: line - 1, col: END }, { line, col: END }, draft, 0));
     } else if (e.key === "Delete" && a === draft.length && b === a && ed.line !== null) {
       // Joins the line below to this one.
       const line = ed.line;
       const sideLines = ed.side === 0 ? info.left.lines : info.right.lines;
       if (line + 1 >= sideLines) return;
-      caretEdit(() => api.editText(id, side, { line, col: 0 }, { line: line + 1, col: 0 }, draft, a));
+      caretEdit(ed.side, () => api.editText(id, side, { line, col: 0 }, { line: line + 1, col: 0 }, draft, a));
     } else if (e.key === "Tab" && !mod) {
-      typeText("\t");
+      editor.insert("\t");
     } else if (mod && e.key === "s") {
       commit(draft, null);
       save();
-    } else if (mod && (e.key === "z" || e.key === "y") && draft === original) {
-      editing = null;
+    } else if (mod && (e.key === "z" || e.key === "y") && !editor.changed) {
       if (e.key === "z" && !e.shiftKey) undo();
       else redo();
     } else {
@@ -1158,25 +1123,21 @@
   }
 
   /** Moves the editor to the line above (`-1`) or below, caret at `col`; false at the edge. */
-  function toLine(ed: NonNullable<typeof editing>, dir: -1 | 1, col: number): boolean {
+  function toLine(ed: Line, dir: -1 | 1, col: number): boolean {
     if (!info) return false;
     const target = ed.line === null ? null : ed.line + dir;
     const sideLines = ed.side === 0 ? info.left.lines : info.right.lines;
     if (target === null || target < 0 || target >= sideLines) return false;
-    const move = (hint: number) => {
-      caretWanted = { side: ed.side, line: target, col, hint: hint + dir };
-      detachEditor();
-      placeCaret();
-    };
-    if (draft === original) move(ed.row);
-    else commit(draft, Math.min(col, draft.length), (r) => r?.caret && move(r.caret.row));
+    const next = (row: number): Caret => ({ side: ed.side, line: target, col, hint: row + dir });
+    if (editor.changed) commit(editor.draft, Math.min(col, editor.draft.length), (e) => e.caret && next(e.caret.row));
+    else editor.moveTo(next(ed.row));
     return true;
   }
 
   function onPaste(e: ClipboardEvent) {
-    if (holdPaste(e)) return;
+    if (editor.holdPaste(e)) return;
     const text = e.clipboardData?.getData("text/plain") ?? "";
-    if (!input || !/[\r\n]/.test(text)) return;
+    if (!/[\r\n]/.test(text)) return;
     e.preventDefault();
     // Handled: the view around the editor must not hold it back to paste it again.
     e.stopPropagation();
@@ -1185,98 +1146,9 @@
 
   /** Pastes into the line editor; several lines replace the selection and become lines of the file. */
   function pasteText(text: string) {
-    if (!input) return;
-    if (!/[\r\n]/.test(text)) return typeText(text);
-    const [a, b] = [input.selectionStart ?? 0, input.selectionEnd ?? 0];
+    if (!/[\r\n]/.test(text)) return editor.insert(text);
+    const { text: draft, from: a, to: b } = editor.typed;
     commit(draft.slice(0, a) + text + draft.slice(b), a + text.length);
-  }
-
-  // ---- Typing ahead ----
-  // An edit that moves the caret takes a moment, and so does loading the row the
-  // caret goes to. Keys typed meanwhile are held back and typed, in order, into
-  // the editor where the edit puts it: else they would go to the line edited
-  // before, and be lost when the editor moves.
-
-  const waiting = () => awaiting || caretWanted !== null;
-  /** Keys held back besides the characters: those that edit, move the caret or leave the line. */
-  const AHEAD_KEYS = new Set(["Enter", "Escape", "Tab", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "F2"]);
-  /** With Ctrl: save, undo, redo, select all. Others (copy, close the tab) work as usual. */
-  const AHEAD_MOD_KEYS = new Set(["s", "z", "Z", "y", "a"]);
-
-  /** Holds a key back while the editor waits; true when it did. */
-  function holdKey(e: KeyboardEvent): boolean {
-    if (!waiting() || e.altKey) return false;
-    const held = e.ctrlKey || e.metaKey ? AHEAD_MOD_KEYS.has(e.key) : e.key.length === 1 || AHEAD_KEYS.has(e.key);
-    if (!held) return false;
-    ahead = [...ahead, { key: e.key, shift: e.shiftKey, ctrl: e.ctrlKey, meta: e.metaKey }];
-    e.preventDefault();
-    e.stopPropagation();
-    return true;
-  }
-
-  function holdPaste(e: ClipboardEvent): boolean {
-    if (!waiting()) return false;
-    const text = e.clipboardData?.getData("text/plain") ?? "";
-    if (text) ahead = [...ahead, { paste: text }];
-    e.preventDefault();
-    e.stopPropagation();
-    return true;
-  }
-
-  /** Types the held keys once the editor is back; stops when one of them makes it wait again. */
-  function replay() {
-    while (ahead.length && !waiting() && !(editing && !inputReady)) {
-      const [next, ...rest] = ahead;
-      ahead = rest;
-      if ("paste" in next) {
-        if (editing) pasteText(next.paste);
-        else if (selected !== null && editable[activeSide]) replaceLines(next.paste, anchor !== null);
-        continue;
-      }
-      const e = new KeyboardEvent("keydown", { key: next.key, shiftKey: next.shift, ctrlKey: next.ctrl, metaKey: next.meta, cancelable: true });
-      if (!editing) onKey(e);
-      else {
-        editKey(e);
-        // What the input itself does with a key the editor leaves to it.
-        if (!e.defaultPrevented) typeKey(e);
-      }
-    }
-  }
-
-  /** Sets the editor's text and selection at once, not waiting for the binding. */
-  function setDraft(text: string, from: number, to = from, dir: "forward" | "backward" = "forward") {
-    draft = text;
-    if (!input) return;
-    input.value = text;
-    input.setSelectionRange(from, to, dir);
-  }
-
-  /** Types `text` over the editor's selection. */
-  function typeText(text: string) {
-    if (!input) return;
-    const [a, b] = [input.selectionStart ?? 0, input.selectionEnd ?? 0];
-    setDraft(draft.slice(0, a) + text + draft.slice(b), a + text.length);
-  }
-
-  /** A held key, as the input would have handled it: characters, deleting, moving the caret. */
-  function typeKey(e: KeyboardEvent) {
-    if (!input) return;
-    const mod = e.ctrlKey || e.metaKey;
-    const [a, b] = [input.selectionStart ?? 0, input.selectionEnd ?? 0];
-    const back = input.selectionDirection === "backward";
-    const [fixed, moving] = back ? [b, a] : [a, b];
-    // Shift extends the selection from its fixed end.
-    const moveTo = (to: number) =>
-      e.shiftKey ? setDraft(draft, Math.min(fixed, to), Math.max(fixed, to), to < fixed ? "backward" : "forward") : setDraft(draft, to);
-    if (e.key.length === 1 && !mod) typeText(e.key);
-    else if (mod && e.key === "a") setDraft(draft, 0, draft.length);
-    else if ((e.key === "Backspace" || e.key === "Delete") && a !== b) typeText("");
-    else if (e.key === "Backspace" && a > 0) setDraft(draft.slice(0, a - 1) + draft.slice(a), a - 1);
-    else if (e.key === "Delete") setDraft(draft.slice(0, a) + draft.slice(a + 1), a);
-    else if (e.key === "ArrowLeft") moveTo(e.shiftKey ? Math.max(0, moving - 1) : a !== b ? a : Math.max(0, a - 1));
-    else if (e.key === "ArrowRight") moveTo(e.shiftKey ? Math.min(draft.length, moving + 1) : a !== b ? b : Math.min(draft.length, b + 1));
-    else if (e.key === "Home") moveTo(0);
-    else if (e.key === "End") moveTo(draft.length);
   }
 
   function copySection(i: number, to: 0 | 1) {
@@ -1284,7 +1156,7 @@
     showAllRows();
     const s = info.sections[i];
     const id = info.id;
-    editing = null;
+    editor.close();
     enqueue(() => api.copyRows(id, s.start, s.end, SIDE_NAMES[to])).then(applyEdit);
   }
 
@@ -1310,7 +1182,7 @@
 
   /** Keep the native text menu while typing into the editor. Diff rows have their own menu. */
   function rowContext(e: MouseEvent, index: number) {
-    if (editing || waiting() || unanswered || loading || !info) return;
+    if (editor.state.name !== "closed" || unanswered || loading || !info) return;
     const target = (e.target as Element).closest<HTMLElement>(".code[data-side], .ln[data-side]");
     if (!target) return;
     e.preventDefault();
@@ -1325,7 +1197,7 @@
   }
 
   function rowMenu(index: number, side: 0 | 1, x: number, y: number, selectedText = "") {
-    if (!info || !cache.has(index) || editing || waiting() || unanswered || loading) return;
+    if (!info || !cache.has(index) || editor.state.name !== "closed" || unanswered || loading) return;
     if (activeSide !== side || !lineRange || index < lineRange[0] || index >= lineRange[1]) {
       anchor = null;
       selected = index;
@@ -1339,7 +1211,7 @@
     const at = info.sections.findIndex((s) => s.start <= index && index < s.end);
     const id = info.id, epoch = generation;
     const run = (action: () => void) => () => {
-      if (info?.id === id && generation === epoch && !waiting() && !unanswered
+      if (info?.id === id && generation === epoch && !editor.busy && !unanswered
         && activeSide === side && lineRange?.[0] === range[0] && lineRange[1] === range[1]) action();
     };
     const items: MenuItem[] = [{
@@ -1425,14 +1297,14 @@
     const side = SIDE_NAMES[activeSide];
     anchor = null;
     selected = r[0];
-    editing = null;
+    editor.close();
     enqueue(() => api.replaceRows(id, side, r[0], r[1], text, replace)).then(applyEdit);
   }
 
   /** Ctrl+V outside the line editor: lines go above the current one, or replace the selected ones. */
   function onViewPaste(e: ClipboardEvent) {
-    if (e.defaultPrevented || holdPaste(e)) return;
-    if (editing || selected === null || !editable[activeSide]) return;
+    if (e.defaultPrevented || editor.holdPaste(e)) return;
+    if (editor.line || selected === null || !editable[activeSide]) return;
     const text = e.clipboardData?.getData("text/plain") ?? "";
     if (!text) return;
     e.preventDefault();
@@ -1456,21 +1328,21 @@
   function setLineEndings(side: 0 | 1, ending: "LF" | "CRLF" | "CR") {
     if (!info) return;
     const id = info.id;
-    editing = null;
+    editor.close();
     enqueue(() => api.setLineEndings(id, SIDE_NAMES[side], ending)).then(applyEdit);
   }
 
   function undo() {
     if (!info) return;
     const id = info.id;
-    editing = null;
+    editor.close();
     enqueue(() => api.undo(id)).then(applyEdit);
   }
 
   function redo() {
     if (!info) return;
     const id = info.id;
-    editing = null;
+    editor.close();
     enqueue(() => api.redo(id)).then(applyEdit);
   }
 
@@ -1479,7 +1351,7 @@
     if (!info) return;
     const id = info.id;
     // The line being typed is an edit too; typed edits land first, so they are saved too.
-    if (editing && draft !== original && !awaiting) commit(draft, null);
+    if (editor.changed) commit(editor.draft, null);
     await queue;
     for (const side of sides) {
       if (!dirty[side]) continue;
@@ -1862,7 +1734,7 @@
       return;
     }
     // Keys typed into the line editor.
-    if (e.target instanceof HTMLInputElement || holdKey(e)) return;
+    if (e.target instanceof HTMLInputElement || editor.hold(e)) return;
     const mod = e.ctrlKey || e.metaKey;
     if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
       keyboardMenu();
@@ -2088,7 +1960,7 @@
       onReopen={() => edit?.[1].openPullRequest(pr.info.url)} extra={commentButton} />
   {/if}
   {#if info && info.view !== "image"}
-    <FilterBar items={rowFilters} value={rowFilter} onSelect={(id) => setRowFilter(id as RowFilter)} disabled={loading || awaiting} legend={lineLegend} {compact}
+    <FilterBar items={rowFilters} value={rowFilter} onSelect={(id) => setRowFilter(id as RowFilter)} disabled={loading || editor.state.name === "sending"} legend={lineLegend} {compact}
       extra={rowFilter !== "all" && rowFilter !== "equal" ? contextControl : undefined} />
   {/if}
 
@@ -2189,13 +2061,13 @@
     <div class="code editing">
       <input
         class="edit"
-        bind:this={input}
-        bind:value={draft}
+        bind:value={editor.draft}
         onkeydown={editKey}
         onpaste={onPaste}
-        readonly={awaiting}
-        onblur={() => !awaiting && editing?.row === index && editing.side === s && commit(draft, null)}
+        readonly={editor.state.name === "sending"}
+        onblur={editor.blur}
         spellcheck="false"
+        {@attach editor.attach}
       />
     </div>
   {/snippet}
@@ -2282,12 +2154,12 @@
         <div class="row" role="row">
           {#each [0, 1] as const as s (s)}
             {#if s === 1}<div class="mid"></div>{/if}
-            {#if editing && editing.row === 0 && editing.side === s}
+            {#if editor.line?.row === 0 && editor.line.side === s}
               {@render lineEditor(0, s, true, "+")}
             {:else}
               <div class="ln fill"></div>
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-              <div class="code fill" data-cue={highlight(0, SIDE_NAMES[s], undefined)} class:editable={editable[s]} onclick={() => openEditor(s, 0)}>{#if editable[s]}<span class="empty-doc">The file is empty. Click to type.</span>{/if}</div>
+              <div class="code fill" data-cue={highlight(0, SIDE_NAMES[s], undefined)} class:editable={editable[s]} onclick={() => !editor.busy && openEditor(s, 0)}>{#if editable[s]}<span class="empty-doc">The file is empty. Click to type.</span>{/if}</div>
             {/if}
           {/each}
         </div>
@@ -2325,7 +2197,7 @@
                     {/if}
                   </div>
                 {/if}
-                {#if editing && editing.row === index && editing.side === s}
+                {#if editor.line?.row === index && editor.line.side === s}
                   {@render lineEditor(index, s, !line, line ? String(line.n + 1) : "+")}
                 {:else if line}
                   {@const matches = hitsAt.get(index * 2 + s)}

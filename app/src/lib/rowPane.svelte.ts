@@ -37,6 +37,11 @@ export class RowPane<T> {
     return this.cache.get(i);
   }
 
+  /** Whether the row was fetched, so that `row` knows it. */
+  has(i: number): boolean {
+    return this.loaded.has(Math.floor(i / CHUNK));
+  }
+
   /** New rows: everything cached is stale. */
   reset(total: number) {
     this.total = total;

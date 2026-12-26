@@ -3,6 +3,7 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { ask } from "./confirm.svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { LineEditor } from "./lineEditor.svelte";
   import { api, END, type Choice, type InputRowView, type LineView, type MergeInfo, type MergeRequest, type ResultRowView } from "./api";
   import { notify } from "./toast.svelte";
   import { RowPane, ROW } from "./rowPane.svelte";
@@ -50,10 +51,18 @@
   let savedNote = $state("");
 
   // Editing a result line.
-  let editing = $state<{ line: number } | null>(null);
-  let draft = $state("");
-  let original = "";
-  let input = $state<HTMLInputElement>();
+  type Line = { line: number; text: string };
+  /** Where the caret goes: a column from the line's start, or from its end. */
+  type Caret = { line: number; col: number; fromEnd?: boolean };
+  const editor = new LineEditor<Line, Caret, MergeInfo>({
+    find: findCaret,
+    openAt: openEditor,
+    reveal: (line) => revealLine(line.line),
+    focus: () => root?.focus({ preventScroll: true }),
+    leave: () => void sendLine(editor.draft),
+    key: (e, typing) => (typing ? editKey(e) : onKey(e)),
+    paste: (text, typing) => typing && pasteText(text),
+  });
   // Edits run one after another, in the order they were made.
   let queue: Promise<unknown> = Promise.resolve();
 
@@ -75,7 +84,7 @@
 
   /** Conflict number (1-based) by block. */
   const conflictNo = $derived(new Map((info?.conflicts ?? []).map((c, i) => [c.block, i + 1])));
-  const anyDirty = $derived(!!info?.dirty || (editing !== null && draft !== original));
+  const anyDirty = $derived(!!info?.dirty || editor.unsaved);
   $effect(() => onDirty?.(anyDirty));
 
   onMount(async () => {
@@ -105,6 +114,7 @@
   function apply(next: MergeInfo, first = false) {
     feedback.show(null);
     info = next;
+    whole = null;
     if (first) inputs.reset(next.inputRows);
     results.reset(next.resultRows);
     onInfo?.(next);
@@ -226,13 +236,8 @@
   }
 
   /** Starts typing into an empty result. */
-  async function editEmpty() {
-    if (!info || editing) return;
-    editing = { line: 0 };
-    draft = original = "";
-    caret = [0, 0];
-    await tick();
-    input?.focus();
+  function editEmpty() {
+    if (info && editor.state.name === "closed") editor.open({ line: 0, text: "" });
   }
 
   // ---- syntax-aware merge ----
@@ -339,109 +344,161 @@
 
   // ---- editing the result ----
 
-  function lineText(line: LineView): string {
-    return line.t;
+  /** The row showing result line `line`; null when there is no such line. */
+  function rowOf(line: number): number | null {
+    if (!info || line < 0) return null;
+    // Each conflict has a header row above its lines.
+    let row = line;
+    for (const c of info.conflicts) if (c.resultRow <= row) row++;
+    return row < results.total ? row : null;
   }
 
-  async function openEditor(row: ResultRowView, col: number | null = null) {
-    if (!info || !row.l) return;
-    if (editing) await commit();
-    // Very long lines are shown cut; edit the whole line.
-    const text = row.l.x || row.l.o ? (await api.mergeResultText(info.id, row.l.n, row.l.n + 1)).replace(/\r?\n$|\r$/, "") : lineText(row.l);
-    editing = { line: row.l.n };
-    draft = original = text;
-    caret = [col ?? text.length, col ?? text.length];
-    current = row.k === "conflict" ? row.i : current;
-    await tick();
-    input?.focus();
-    const at = col ?? text.length;
-    input?.setSelectionRange(at, at);
+  function revealLine(line: number) {
+    const row = rowOf(line);
+    if (row === null) return;
+    const top = results.scrollTop * results.scale;
+    if (row * ROW < top || (row + 1) * ROW > top + results.viewHeight) scrollPane(resultEl, results, row);
   }
 
-  /** Writes the line being edited; `then` runs with the caret's next line once queued. */
-  function commit(): Promise<unknown> {
-    if (!editing || !info) return Promise.resolve();
-    const { line } = editing;
-    const text = draft;
-    editing = null;
-    if (text === original) return Promise.resolve();
+  /** Very long lines are shown cut; the whole line is fetched to edit it. Null when that failed. */
+  let whole: { line: number; text: string | null | undefined } | null = null;
+  async function fetchWhole(line: number) {
+    if (!info) return;
+    const mine = (whole = { line, text: undefined as string | null | undefined });
+    try {
+      mine.text = (await api.mergeResultText(info.id, line, line + 1)).replace(/\r?\n$|\r$/, "");
+    } catch (e) {
+      mine.text = null;
+      error = String(e);
+    }
+    if (whole === mine) editor.place();
+  }
+
+  /** The row of the line the caret goes to, once it can be edited. */
+  function findCaret({ line }: Caret): number | null | undefined {
+    const row = rowOf(line);
+    if (row === null) return null;
+    if (!results.has(row)) {
+      revealLine(line);
+      return undefined;
+    }
+    const shown = results.row(row)?.l;
+    if (shown?.n !== line) return null;
+    if (shown.x || shown.o) {
+      if (whole?.line !== line) fetchWhole(line);
+      if (whole?.text === undefined) return undefined;
+      if (whole.text === null) {
+        // Asked for again by the next click.
+        whole = null;
+        return null;
+      }
+    }
+    return row;
+  }
+
+  function openEditor(at: number, { line, col, fromEnd }: Caret) {
+    const row = results.row(at);
+    if (!row?.l) return;
+    const text = row.l.x || row.l.o ? (whole?.text ?? "") : row.l.t;
+    if (row.k === "conflict") current = row.i;
+    editor.open({ line, text }, fromEnd ? Math.max(0, text.length - col) : col);
+  }
+
+  // The rows of the caret's line arrived.
+  $effect(() => {
+    void results.version;
+    untrack(() => editor.place());
+  });
+
+  /** A click on a line puts the caret at its end. */
+  function clickLine(line: number) {
+    // Also a click into the input itself.
+    if (editor.busy || editor.line?.line === line) return;
+    const to: Caret = { line, col: END };
+    if (editor.changed) sendLine(editor.draft, () => to);
+    else editor.moveTo(to);
+  }
+
+  /** A changed line is sent by the click on the other one, not already as the button goes
+   *  down: that would fetch the rows again, and the click would reach none. */
+  function keepEditor(e: MouseEvent, line: number) {
+    if (editor.changed && editor.line?.line !== line) e.preventDefault();
+  }
+
+  /** Runs a change after which typing goes on at `next`. */
+  function caretChange(run: () => Promise<MergeInfo>, next: Caret, leave = false) {
+    const id = editor.send(() => next, leave);
+    change(run).then((i) => {
+      editor.settle(id, i);
+      editor.place();
+    });
+  }
+
+  /** Sends `text` for the line being edited; the caret then goes to `next`, or the line is left. */
+  function sendLine(text: string, next?: () => Caret): Promise<unknown> {
+    const at = editor.openLine;
+    if (!at || !info) return Promise.resolve();
     const id = info.id;
-    return change(() => api.mergeEdit(id, { line, col: 0 }, { line, col: END }, text));
+    const run = () => api.mergeEdit(id, { line: at.line, col: 0 }, { line: at.line, col: END }, text);
+    if (next) {
+      caretChange(run, next());
+      return queue;
+    }
+    editor.close();
+    return text === at.text ? Promise.resolve() : change(run);
   }
 
-  async function editKey(e: KeyboardEvent) {
-    if (!editing || !info || !input) return;
+  function editKey(e: KeyboardEvent) {
+    if (editor.hold(e) || editor.state.name !== "typing" || !info) return;
     const id = info.id;
-    const line = editing.line;
-    const [a, b] = [input.selectionStart ?? 0, input.selectionEnd ?? 0];
+    const { line, text: original } = editor.state.line;
+    const { text: draft, from: a, to: b } = editor.typed;
+    const mod = e.ctrlKey || e.metaKey;
     if (e.key === "Escape") {
-      e.preventDefault();
-      draft = original;
-      editing = null;
+      editor.close();
       root?.focus();
     } else if (e.key === "Enter") {
-      // Splits the line; typing goes on in the new line at once.
-      e.preventDefault();
-      const head = draft.slice(0, a);
-      const tail = draft.slice(b);
-      editing = null;
-      change(() => api.mergeEdit(id, { line, col: 0 }, { line, col: END }, head + "\n" + tail));
-      editing = { line: line + 1 };
-      draft = original = tail;
-      caret = [0, 0];
-      await tick();
-      input?.focus();
-      input?.setSelectionRange(0, 0);
-    } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey) {
-      e.preventDefault();
-      const target = line + (e.key === "ArrowUp" ? -1 : 1);
-      const col = a;
-      await commit();
-      await queue;
-      const row = findResultRow(target);
-      if (row) openEditor(row, col);
-      else root?.focus();
+      // Splits the line; typing goes on in the new line.
+      sendLine(draft.slice(0, a) + "\n" + draft.slice(b), () => ({ line: line + 1, col: 0 }));
+    } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.altKey) {
+      const to: Caret = { line: line + (e.key === "ArrowUp" ? -1 : 1), col: a };
+      if (draft === original) editor.moveTo(to);
+      else if (rowOf(to.line) !== null) sendLine(draft, () => to);
+      else sendLine(draft);
     } else if (e.key === "Backspace" && a === 0 && b === 0 && line > 0) {
       // Joins the line to the one above.
-      e.preventDefault();
-      const above = findResultRow(line - 1);
-      if (!above?.l) return;
-      const prev = above.l.x || above.l.o ? null : above.l.t;
-      const text = draft;
-      editing = null;
-      await change(() => api.mergeEdit(id, { line: line - 1, col: END }, { line, col: END }, text));
-      const row = findResultRow(line - 1) ?? (await waitRow(line - 1));
-      if (row) openEditor(row, prev?.length ?? null);
-    } else if (e.key === "Delete" && a === draft.length && b === a && info && line + 1 < info.resultRows) {
-      e.preventDefault();
-      const text = draft;
-      editing = null;
-      await change(() => api.mergeEdit(id, { line, col: 0 }, { line: line + 1, col: 0 }, text));
-      const row = findResultRow(line) ?? (await waitRow(line));
-      if (row) openEditor(row, text.length);
-    } else if (e.key === "Tab") {
-      e.preventDefault();
-      draft = draft.slice(0, a) + "\t" + draft.slice(b);
-      await tick();
-      input.setSelectionRange(a + 1, a + 1);
-    } else if ((e.ctrlKey || e.metaKey) && e.key === "s") {
-      e.preventDefault();
-      await commit();
+      caretChange(() => api.mergeEdit(id, { line: line - 1, col: END }, { line, col: END }, draft), { line: line - 1, col: draft.length, fromEnd: true });
+    } else if (e.key === "Delete" && a === draft.length && b === a && rowOf(line + 1) !== null) {
+      // Joins the line below to this one.
+      caretChange(() => api.mergeEdit(id, { line, col: 0 }, { line: line + 1, col: 0 }, draft), { line, col: draft.length });
+    } else if (e.key === "Tab" && !mod) {
+      editor.insert("\t");
+    } else if (mod && e.key === "s") {
       save();
+    } else {
+      return;
     }
+    e.preventDefault();
+    e.stopPropagation();
   }
 
   function onPaste(e: ClipboardEvent) {
+    if (editor.holdPaste(e)) return;
     const text = e.clipboardData?.getData("text/plain") ?? "";
-    if (!editing || !info || !input || !/[\r\n]/.test(text)) return;
-    // Several lines become lines of the result.
+    if (!/[\r\n]/.test(text)) return;
     e.preventDefault();
-    const [a, b] = [input.selectionStart ?? 0, input.selectionEnd ?? 0];
-    const line = editing.line;
-    const merged = draft.slice(0, a) + text + draft.slice(b);
-    const id = info.id;
-    editing = null;
-    change(() => api.mergeEdit(id, { line, col: 0 }, { line, col: END }, merged));
+    pasteText(text);
+  }
+
+  /** Pastes into the line editor; several lines become lines of the result, with the caret after them. */
+  function pasteText(text: string) {
+    if (!/[\r\n]/.test(text)) return editor.insert(text);
+    const line = editor.openLine?.line;
+    if (line === undefined) return;
+    const { text: draft, from: a, to: b } = editor.typed;
+    const tail = draft.slice(b);
+    const breaks = text.match(/\r\n|\r|\n/g)?.length ?? 0;
+    sendLine(draft.slice(0, a) + text + tail, () => ({ line: line + breaks, col: tail.length, fromEnd: true }));
   }
 
   // ---- whole input lines ----
@@ -470,93 +527,11 @@
     }
   }
 
-  // ---- typing on while the editor is drawn again ----
-  // An edit reloads the result's rows, which draws the line editor anew. The new
-  // editor takes the focus and the caret of the old one, and keys typed while
-  // there is none are held and typed into it.
-
-  /** Where the caret is in the line being edited, kept while the editor is drawn again. */
-  let caret: [number, number] = [0, 0];
-  let held: { key: string; shift: boolean }[] = [];
-
-  function attachEditor(el: HTMLInputElement) {
-    // Runs once per editor drawn, not again when the state it reads changes.
-    const line = untrack(() => {
-      el.focus();
-      const [a, b] = [Math.min(caret[0], el.value.length), Math.min(caret[1], el.value.length)];
-      el.setSelectionRange(a, b);
-      replayHeld(el);
-      return editing?.line;
-    });
-    return () => {
-      // Only when the same line is drawn again; a move to another line sets its own caret.
-      if (editing?.line === line) caret = [el.selectionStart ?? 0, el.selectionEnd ?? 0];
-    };
-  }
-
-  /** Holds a key that reached no element while a line is being edited; true when it did. */
-  function holdEditorKey(e: KeyboardEvent): boolean {
-    if (!editing || input?.isConnected || e.ctrlKey || e.metaKey || e.altKey) return false;
-    if (e.key.length !== 1 && !["Enter", "Backspace", "Delete", "Tab", "Escape"].includes(e.key)) return false;
-    held.push({ key: e.key, shift: e.shiftKey });
-    e.preventDefault();
-    return true;
-  }
-
-  /** Types the held keys; stops at one that edits the result, until the editor is back. */
-  function replayHeld(el: HTMLInputElement) {
-    while (held.length && editing && el.isConnected) {
-      const { key, shift } = held.shift()!;
-      const [a, b] = [el.selectionStart ?? 0, el.selectionEnd ?? 0];
-      const put = (text: string, from: number, to: number, at: number) => {
-        draft = draft.slice(0, from) + text + draft.slice(to);
-        el.value = draft;
-        el.setSelectionRange(at, at);
-      };
-      if (key.length === 1) {
-        put(key, a, b, a + 1);
-        continue;
-      }
-      const e = new KeyboardEvent("keydown", { key, shiftKey: shift, cancelable: true });
-      editKey(e);
-      if (key === "Tab" || e.defaultPrevented === false) {
-        // What the input itself does with the key.
-        if (key === "Backspace" && (a > 0 || b > a)) put("", b > a ? a : a - 1, b, b > a ? a : a - 1);
-        else if (key === "Delete" && (b > a || a < draft.length)) put("", a, b > a ? b : a + 1, a);
-        continue;
-      }
-      // Enter and joining lines change the result: the rest waits for the new editor.
-      break;
-    }
-  }
-
-  /** The row showing result line `line`, if loaded. */
-  function findResultRow(line: number): ResultRowView | undefined {
-    if (!info) return undefined;
-    void results.version;
-    // A line's row is the line plus the conflict headers above it.
-    const guess = line + info.conflicts.filter((c) => c.resultRow <= line + info!.conflicts.indexOf(c)).length;
-    for (const r of [guess, guess - 1, guess + 1, guess - 2, guess + 2]) {
-      const row = results.row(r);
-      if (row?.l?.n === line) return row;
-    }
-    return undefined;
-  }
-
-  async function waitRow(line: number): Promise<ResultRowView | undefined> {
-    for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 25));
-      const row = findResultRow(line);
-      if (row) return row;
-    }
-    return undefined;
-  }
-
   // ---- saving, undo ----
 
   async function save() {
     if (!info) return;
-    await commit();
+    await sendLine(editor.draft);
     await queue;
     if (!info) return;
     let markers = false;
@@ -598,7 +573,7 @@
   function undo(redo: boolean) {
     if (!info) return;
     const id = info.id;
-    editing = null;
+    editor.close();
     change(() => api.mergeUndo(id, redo));
   }
 
@@ -609,7 +584,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.target instanceof HTMLInputElement) return;
+    if (e.target instanceof HTMLInputElement || editor.hold(e)) return;
     const mod = e.ctrlKey || e.metaKey;
     if (e.key === "F8" || e.key === "F7") {
       e.preventDefault();
@@ -737,17 +712,17 @@
   }
 </script>
 
-{#snippet editor(n: number)}
+{#snippet lineInput(n: number)}
   <input
     class="editor"
-    bind:this={input}
-    bind:value={draft}
+    bind:value={editor.draft}
     onkeydown={editKey}
     onpaste={onPaste}
-    onblur={(e) => e.currentTarget.isConnected && commit()}
+    readonly={editor.state.name === "sending"}
+    onblur={editor.blur}
     spellcheck="false"
     aria-label="Edit line {n + 1}"
-    {@attach attachEditor}
+    {@attach editor.attach}
   />
 {/snippet}
 
@@ -767,7 +742,10 @@
 {/if}
 
 <!-- Keys that reach no element (after the button that had focus went away) still count while this tab shows. -->
-<svelte:window onkeydown={(e) => e.target === document.body && root?.offsetParent && (holdEditorKey(e) || onKey(e))} />
+<svelte:window
+  onkeydown={(e) => e.target === document.body && root?.offsetParent && onKey(e)}
+  onpaste={(e) => e.target === document.body && root?.offsetParent && editor.holdPaste(e)}
+/>
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <div class="merge" style:--cue-animation={feedback.animation} bind:this={root} tabindex="0" onpointerdown={cancelAdvance} onwheel={cancelAdvance} onkeydown={onKey} role="application" aria-label="Merge">
@@ -946,8 +924,8 @@
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div class="rrow empty" onclick={editEmpty}>
           <span class="no">1</span>
-          {#if editing?.line === 0}
-            {@render editor(0)}
+          {#if editor.line?.line === 0}
+            {@render lineInput(0)}
           {:else}
             <span class="code hint">The result is empty. Click to type.</span>
           {/if}
@@ -985,12 +963,13 @@
                 {/if}
               </div>
             {:else}
+              {@const line = row.l.n}
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div data-cue={feedback.value?.block === row.i ? (row.c === "unresolved" ? "undo" : "received") : undefined} class="rrow {resultTint(row)}" class:current={row.i === current && row.k === "conflict"} onclick={() => openEditor(row)}>
+              <div data-cue={feedback.value?.block === row.i ? (row.c === "unresolved" ? "undo" : "received") : undefined} class="rrow {resultTint(row)}" class:current={row.i === current && row.k === "conflict"} onmousedown={(e) => keepEditor(e, line)} onclick={() => clickLine(line)}>
                 <span class="no">{row.l.n + 1}</span>
-                {#if editing?.line === row.l.n}
-                  {@render editor(row.l.n)}
+                {#if editor.line?.line === row.l.n}
+                  {@render lineInput(row.l.n)}
                 {:else}
                   <span class="code" style:text-indent="{-hx[3]}px">{#if row.l.o}<span class="cut">…</span>{/if}{#each segments(row.l) as seg, si (si)}<span style:color={seg.color}>{seg.text}</span>{/each}{#if row.l.x}<span class="cut">…</span>{/if}</span>
                 {/if}

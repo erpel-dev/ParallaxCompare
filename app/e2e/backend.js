@@ -152,7 +152,14 @@
   });
 
   const calls = [];
+  const heldSyntax = [];
   const commands = {
+    syntax_engine: ({ engine }) => ({ name: engine === "builtin" ? "weave" : engine, version: "1" }),
+    merge_info: () => merge(),
+    repo_conflicts: () => ({ workdir: "/work/repo", summary: "Merge of feature", labels: { local: "main", base: "base", remote: "feature" }, files: [{ path: "a.ts", kind: "bothModified", text: true, special: null }] }),
+    // Answers once the test says so.
+    structured_merge_conflict: () => new Promise((resolve) => heldSyntax.push(() => resolve(0))),
+    file_history: () => ({ worktree: null, commits: [] }),
     app_info: () => ({ version: "0.0.0", revision: "test", os: "linux", arch: "x86_64", tempDir: "/tmp" }),
     open_merge: merge,
     merge_input_rows: ({ start, count }) => [
@@ -262,6 +269,95 @@
     },
   };
 
+  // editor: changed.txt and the merge result are texts that can be edited, answered
+  // from the edits made. Edits and rows can be held back, to type meanwhile.
+  let editsHeld = false, rowsHeld = false, failEdit = false;
+  const heldEdits = [], heldRows = [];
+  const texts = { left: ["one", "two", "three", "four"], right: ["one", "two", "3", "four"], result: ["alpha", "beta", "gamma", "delta"] };
+  if (scenario.has("editor")) {
+    // long: enough lines to scroll the edited one away.
+    if (scenario.has("long")) for (const name in texts) texts[name].push(...Array.from({ length: 150 }, (_, i) => `line ${i + 5}`));
+    const saved = structuredClone(texts);
+    let past = [], future = [];
+    /** Replaces text between two positions, as the backend does; returns where `caret` units into it are. */
+    const replace = (name, from, to, text, caret) => {
+      const lines = texts[name];
+      const head = (lines[from.line] ?? "").slice(0, from.col), tail = (lines[to.line] ?? "").slice(to.col);
+      texts[name] = [...lines.slice(0, from.line), ...(head + text + tail).split("\n"), ...lines.slice(to.line + 1)];
+      if (caret === null) return null;
+      const before = (head + text.slice(0, caret)).split("\n");
+      return { line: from.line + before.length - 1, col: before.at(-1).length };
+    };
+    const kind = (i) => (texts.left[i] === texts.right[i] ? "equal" : "changed");
+    const rowCount = () => Math.max(texts.left.length, texts.right.length);
+    const at = (name, i) => (i < texts[name].length ? line(i, texts[name][i]) : null);
+    const state = (focusRow = null, caret = null) => {
+      const rows = Array.from({ length: rowCount() }, (_, i) => i);
+      return {
+        rows: rows.length, sections: rows.filter((i) => kind(i) === "changed").map((i) => ({ start: i, end: i + 1 })),
+        rowRuns: rows.map((i) => ({ start: i, end: i + 1, kind: kind(i) })), stats: { changed: 1, added: 0, removed: 0, minor: 0 },
+        lines: [texts.left.length, texts.right.length], dirty: ["left", "right"].map((s) => texts[s].join("\n") !== saved[s].join("\n")),
+        exists: [true, true], canUndo: past.length > 0, canRedo: future.length > 0, identical: false, lineEndings: ["LF", "LF"], focusRow,
+        copy: null, caret: caret && { row: caret.line, ...caret }, sizes: [14, 14], problems: [null, null], stale: false,
+      };
+    };
+    const answer = (run) => async (args) => {
+      if (editsHeld) await new Promise((resolve) => heldEdits.push(resolve));
+      if (failEdit) {
+        failEdit = false;
+        throw new Error("The edit failed");
+      }
+      return run(args);
+    };
+    const edit = (run) => answer((args) => {
+      past.push(structuredClone(texts));
+      future = [];
+      return run(args);
+    });
+    const step = (from, to, reply) => answer(() => {
+      if (from().length) {
+        to().push(structuredClone(texts));
+        Object.assign(texts, from().pop());
+      }
+      return reply();
+    });
+    const mergeState = () => ({ ...merge(), stats: { automatic: 0, conflicts: 0, unresolved: 0 }, conflicts: [], blockRows: [[0, 0]], clean: true, dirty: past.length > 0, canUndo: past.length > 0, resultRows: texts.result.length });
+    const openDiff = commands.open_file_diff;
+    Object.assign(commands, {
+      open_file_diff: (args) => ({ ...openDiff(args), ...state(), left: { ...fileSide, lines: texts.left.length, editable: true }, right: { ...fileSide, lines: texts.right.length, editable: true } }),
+      file_rows: async ({ start, count }) => {
+        const rows = Array.from({ length: Math.max(0, Math.min(count, rowCount() - start)) }, (_, i) => ({ k: kind(start + i), l: at("left", start + i), r: at("right", start + i) }));
+        if (rowsHeld) await new Promise((resolve) => heldRows.push(resolve));
+        return rows;
+      },
+      edit_text: edit(({ side, from, to, text, caret }) => state(from.line, replace(side, from, to, text, caret))),
+      replace_rows: edit(({ side, start, end, text, replace: over }) => {
+        texts[side].splice(start, over ? end - start : 0, ...(text ? text.split("\n") : []));
+        return state(start);
+      }),
+      undo: step(() => past, () => future, state),
+      redo: step(() => future, () => past, state),
+      save_side: ({ side }) => {
+        saved[side] = [...texts[side]];
+        return state();
+      },
+      open_merge: mergeState,
+      merge_info: mergeState,
+      merge_result_rows: async ({ start, count }) => {
+        const rows = texts.result.slice(start, start + count).map((t, i) => ({ l: line(start + i, t), c: "auto", i: 0, k: "unchanged" }));
+        if (rowsHeld) await new Promise((resolve) => heldRows.push(resolve));
+        return rows;
+      },
+      merge_result_text: ({ start, end }) => texts.result.slice(start, end).join("\n"),
+      merge_edit: edit(({ from, to, text }) => {
+        replace("result", from, to, text, null);
+        return mergeState();
+      }),
+      merge_undo: ({ redo }) => step(() => (redo ? future : past), () => (redo ? past : future), mergeState)(),
+      merge_save: () => ({ info: mergeState(), clean: true, stale: false }),
+    });
+  }
+
   let callbacks = 0;
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
@@ -289,6 +385,13 @@
     emit(event, payload) {
       for (const handler of listeners.get(event) ?? []) window["_" + handler]({ event, payload });
     },
+    text: (name) => texts[name],
+    finishSyntax() { heldSyntax.splice(0).forEach((answer) => answer()); },
+    holdEdits() { editsHeld = true; },
+    releaseEdits() { editsHeld = false; heldEdits.splice(0).forEach((resolve) => resolve()); },
+    failNextEdit() { failEdit = true; },
+    holdRows() { rowsHeld = true; },
+    releaseRows() { rowsHeld = false; heldRows.splice(0).forEach((resolve) => resolve()); },
     holdRefresh() { holdRefresh = true; },
     holdNextExpand(path) { holdExpand = path; },
     finishExpand() { finishExpand(); },
