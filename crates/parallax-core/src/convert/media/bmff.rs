@@ -236,7 +236,7 @@ fn track(trak: &[u8]) -> Option<Track> {
             (c.be32(), c.be32().map(u64::from))
         };
         if let (Some(ts), Some(d)) = (ts.filter(|&t| t > 0), d) {
-            track_seconds = (d != u32::MAX as u64 && d != u64::MAX).then(|| d as f64 / ts as f64);
+            track_seconds = (d != u32::MAX as u64 && d != u64::MAX).then_some(d as f64 / ts as f64);
         }
         language = c.be16().and_then(packed_language);
     }

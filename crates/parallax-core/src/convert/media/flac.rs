@@ -46,7 +46,7 @@ impl StreamInfo {
     }
 
     pub fn seconds(&self) -> Option<f64> {
-        (self.samples > 0 && self.sample_rate > 0).then(|| self.samples as f64 / self.sample_rate as f64)
+        (self.samples > 0 && self.sample_rate > 0).then_some(self.samples as f64 / self.sample_rate as f64)
     }
 }
 
