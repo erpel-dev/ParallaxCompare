@@ -163,6 +163,7 @@
     [leftPreview, rightPreview] = [rightPreview, leftPreview];
   }
   async function enterPR(url: string) {
+    extra = null;
     prUrl = url;
     prMode = true;
     prResult = null;
@@ -215,6 +216,7 @@
   function edit(c: SavedComparison) {
     if (c.pullRequest) enterPR(c.pullRequest.url);
     else {
+      extra = null;
       prMode = false;
       prUrl = "";
       left = pickerFor(c.left);
@@ -244,7 +246,8 @@
       busy = null;
     }
   }
-  /** Drops fill the form so detected types can be reviewed before Compare. */
+  /** Drops fill the form so detected types can be reviewed before Compare; a merge or
+   *  conflicts form gives way to it, so that what was filled in shows. */
   export async function fill(leftPath?: string, rightPath?: string) {
     const prs = [leftPath, rightPath].filter((p): p is string => !!p && isPullRequestUrl(p));
     if (prs.length) {
@@ -255,6 +258,7 @@
       await enterPR(prs[0]);
       return;
     }
+    extra = null;
     prMode = false;
     prUrl = "";
     if (leftPath) left = { path: leftPath };

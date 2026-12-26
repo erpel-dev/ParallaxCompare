@@ -106,6 +106,8 @@
     const run = ++checkRun;
     syntaxLeft = {};
     checkedWith = "";
+    // The run this one replaces leaves it as it is; without an engine none follows.
+    checking = false;
     const engine = await syntaxMerge.detect();
     if (!engine || run !== checkRun) return;
     checkedWith = engine.name;

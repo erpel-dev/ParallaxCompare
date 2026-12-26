@@ -73,22 +73,24 @@
     })[info.kind],
   );
 
-  let editing = $state(false);
+  /** What is open on this side; one at a time. */
+  let panel = $state<"path" | "menu" | "picker" | "history" | null>(null);
+  /** Closes a panel once its work is done, unless another was opened meanwhile. */
+  function close(which: typeof panel) {
+    if (panel === which) panel = null;
+  }
   let text = $state("");
   let original: SourceSpec | null = null;
   let busy = $state(false);
   let input = $state<HTMLInputElement>();
-  let picking = $state(false);
   let picker = $state<PickerValue>({ path: "" });
   let pickerPreview = $state<PickerPreview | null>(null);
   let pickerError = $state("");
-  let menu = $state(false);
   let bar = $state<HTMLDivElement>();
   let menuError = $state("");
   /** The side as of opening the menu, to tell which actions apply. */
   let menuSpec = $state<SourceSpec | null>(null);
   let history = $state<FileHistory | null>(null);
-  let historyOpen = $state(false);
   let historyError = $state("");
   let currentText = $state("");
 
@@ -101,10 +103,10 @@
   }
 
   async function startEdit() {
-    if (!edit || editing || busy) return;
+    if (!edit || panel === "path" || busy) return;
     original = await current();
     text = sourceText(original);
-    editing = true;
+    panel = "path";
     await tick();
     input?.focus();
     input?.select();
@@ -123,19 +125,19 @@
     if (busy) return;
     const typed = text.trim();
     if (!typed || (original && typed === sourceText(original))) {
-      editing = false;
+      panel = null;
       return;
     }
     busy = true;
     try {
       if (isPullRequestUrl(typed)) {
-        if (await edit!.openPullRequest(typed)) editing = false;
+        if (await edit!.openPullRequest(typed)) close("path");
         else input?.focus();
       } else {
         let spec = await api.parseSource(typed);
         // A worktree side stays a worktree when only its folder is retyped.
         if (original?.type === "gitWorktree" && spec.type === "local") spec = { type: "gitWorktree", repo: spec.path };
-        if (await apply(spec)) editing = false;
+        if (await apply(spec)) close("path");
         else input?.focus();
       }
     } catch (e) {
@@ -180,21 +182,18 @@
     picker = pickerFor(spec ?? (await current()));
     pickerError = "";
     pickerPreview = null;
-    editing = false;
-    menu = false;
-    picking = true;
+    panel = "picker";
   }
 
   async function openMenu() {
     if (!edit || busy) return;
-    if (menu) {
-      menu = false;
+    if (panel === "menu") {
+      panel = null;
       return;
     }
     menuError = "";
     menuSpec = await current();
-    picking = historyOpen = false;
-    menu = true;
+    panel = "menu";
   }
 
   const onDisk = (spec: SourceSpec | null) =>
@@ -203,7 +202,7 @@
   async function openWith(reveal: boolean) {
     try {
       await api.openSource(menuSpec!, reveal);
-      menu = false;
+      close("menu");
     } catch (e) {
       menuError = String(e);
     }
@@ -212,7 +211,7 @@
   async function copyPath() {
     try {
       await navigator.clipboard.writeText(sourceText(menuSpec!));
-      menu = false;
+      close("menu");
       notify("Path copied", "info");
     } catch (e) {
       menuError = String(e);
@@ -221,11 +220,10 @@
 
   async function showHistory() {
     const spec = menuSpec ?? (await current());
-    menu = false;
     history = null;
     historyError = "";
     currentText = sourceText(spec);
-    historyOpen = true;
+    panel = "history";
     try {
       history = await api.fileHistory(spec);
     } catch (e) {
@@ -234,12 +232,12 @@
   }
 
   async function pickVersion(spec: SourceSpec) {
-    if (await apply(spec)) historyOpen = false;
+    if (await apply(spec)) close("history");
   }
 
-  /** Closes the menu and popovers on a click elsewhere. */
+  /** Closes the menu and the history on a click elsewhere. */
   function outside(e: MouseEvent) {
-    if ((menu || historyOpen) && bar && !bar.contains(e.target as Node)) menu = historyOpen = false;
+    if ((panel === "menu" || panel === "history") && bar && !bar.contains(e.target as Node)) panel = null;
   }
 
   /** Runs an action on the side as compared now; failures become a notice. */
@@ -297,17 +295,17 @@
     if (!usable(pickerPreview, picker) && !isPullRequestUrl(picker.path)) return;
     pickerError = "";
     try {
-      if (isPullRequestUrl(picker.path)) { if (await edit!.openPullRequest(picker.path)) picking = false; }
-      else if (await apply(await toSpec(picker))) picking = false;
+      if (isPullRequestUrl(picker.path)) { if (await edit!.openPullRequest(picker.path)) close("picker"); }
+      else if (await apply(await toSpec(picker))) close("picker");
     } catch (e) { pickerError = String(e); }
   }
 </script>
 
 <svelte:window onmousedown={outside} />
 
-<div class="bar" bind:this={bar} class:editable={!!edit} title={editing ? "" : info.commitSummary ?? info.display}>
+<div class="bar" bind:this={bar} class:editable={!!edit} title={panel === "path" ? "" : info.commitSummary ?? info.display}>
   <span class="badge {badge[1]}">{badge[0]}</span>
-  {#if editing}
+  {#if panel === "path"}
     <div class="path edit">
       <PathInput
         bind:value={text}
@@ -315,8 +313,8 @@
         disabled={busy}
         label="{title} path"
         onEnter={commit}
-        onEscape={() => (editing = false)}
-        onblur={() => !busy && (editing = false)}
+        onEscape={() => (panel = null)}
+        onblur={() => !busy && close("path")}
       />
     </div>
   {:else if edit}
@@ -353,10 +351,10 @@
       disabled={busy}
       title={info.kind === "gitRev" ? "Choose another revision" : edit.file || info.kind === "archive" ? "Choose another file" : "Choose another folder"}
     >{info.kind === "gitRev" ? "⎇" : "📂"}</button>
-    <button class="icon" class:on={menu} onclick={openMenu} disabled={busy} title="More: change this side, history, open">▾</button>
+    <button class="icon" class:on={panel === "menu"} onclick={openMenu} disabled={busy} title="More: change this side, history, open">▾</button>
   {/if}
 
-  {#if menu}
+  {#if panel === "menu"}
     <div class="menu" role="menu">
       <button role="menuitem" onclick={() => openPicker(menuSpec ?? undefined)}>Change side…</button>
       {#if edit?.file}
@@ -370,7 +368,7 @@
     </div>
   {/if}
 
-  {#if historyOpen}
+  {#if panel === "history"}
     <div class="popover history">
       <header>Git history · {title} side</header>
       {#if historyError}
@@ -394,11 +392,11 @@
           {#if !history.commits.length}<p class="dim">No commit changed this file.</p>{/if}
         </div>
       {/if}
-      <footer><button onclick={() => (historyOpen = false)}>Close</button></footer>
+      <footer><button onclick={() => (panel = null)}>Close</button></footer>
     </div>
   {/if}
 
-  {#if picking}
+  {#if panel === "picker"}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <form
       class="popover"
@@ -406,14 +404,14 @@
       onkeydown={(e) => {
         if (e.key === "Escape") {
           e.stopPropagation();
-          picking = false;
+          panel = null;
         }
       }}
     >
       <SidePicker title="{title} side" bind:value={picker} bind:preview={pickerPreview} onEnter={() => bar?.querySelector<HTMLFormElement>("form.popover")?.requestSubmit()} />
       {#if pickerError}<p class="err" role="alert">{pickerError}</p>{/if}
       <footer>
-        <button type="button" onclick={() => (picking = false)}>Cancel</button>
+        <button type="button" onclick={() => (panel = null)}>Cancel</button>
         <button type="submit" class="primary" disabled={busy || (!usable(pickerPreview, picker) && !isPullRequestUrl(picker.path))}>Compare</button>
       </footer>
     </form>

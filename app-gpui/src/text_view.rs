@@ -418,11 +418,30 @@ impl TextView {
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_go_back {
-            return;
+        if self.can_go_back {
+            self.unless_unsaved(window, cx, |_, cx| cx.emit(TextEvent::Back));
         }
+    }
+
+    /// Reads the files again, in another view if one is given.
+    fn reload(&mut self, view: Option<View>, window: &mut Window, cx: &mut Context<Self>) {
+        self.unless_unsaved(window, cx, move |this, cx| {
+            this.requested = view;
+            this.state = State::Loading;
+            this.load(cx);
+            cx.notify();
+        });
+    }
+
+    /// Runs what drops the edits; with unsaved ones, only once the answer is to discard them.
+    fn unless_unsaved(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
         if !self.dirty() {
-            return cx.emit(TextEvent::Back);
+            return run(self, cx);
         }
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -433,7 +452,7 @@ impl TextView {
         );
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |_, cx| cx.emit(TextEvent::Back));
+                let _ = this.update(cx, run);
             }
         })
         .detach();
@@ -622,12 +641,8 @@ impl TextView {
             .iter()
             .map(|&v| {
                 let weak = weak.clone();
-                Item::run(v.label(), v == current, move |_, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.requested = Some(v);
-                        this.state = State::Loading;
-                        this.load(cx);
-                    });
+                Item::run(v.label(), v == current, move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.reload(Some(v), window, cx));
                 })
             })
             .collect();
@@ -1462,10 +1477,8 @@ impl Render for TextView {
                                 .text_color(style::accent())
                                 .cursor_pointer()
                                 .child(format!("The files are equal in “{}”. Show them there.", v.label()))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.requested = Some(v);
-                                    this.state = State::Loading;
-                                    this.load(cx);
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.reload(Some(v), window, cx);
                                 })),
                         )
                     })
@@ -1523,10 +1536,7 @@ impl Render for TextView {
             .on_action(cx.listener(|this, _: &ScrollRight, _, cx| this.scroll_by(80.0, cx)))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(true, cx)))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_selection(false, cx)))
-            .on_action(cx.listener(|this, _: &Refresh, _, cx| {
-                this.state = State::Loading;
-                this.load(cx)
-            }))
+            .on_action(cx.listener(|this, _: &Refresh, window, cx| this.reload(this.requested, window, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -1618,6 +1628,46 @@ mod tests {
 mod ui_tests {
     use super::*;
     use gpui::TestAppContext;
+
+    /// F5 and another view read the files again, which would drop the edits.
+    #[gpui::test]
+    fn reading_the_files_again_asks_before_dropping_edits(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (l, r) = (dir.path().join("l.txt"), dir.path().join("r.txt"));
+        std::fs::write(&l, "alpha\nbeta\n").unwrap();
+        std::fs::write(&r, "alpha\nBETA\n").unwrap();
+        let session = Arc::new(Session::open(&l.to_string_lossy(), &r.to_string_lossy()).unwrap());
+        cx.update(|cx| {
+            style::init(cx);
+            cx.bind_keys(crate::actions::bindings());
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| TextView::new(session, String::new(), "l ↔ r".into(), false, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus(&view.read(cx).focus));
+
+        // Without edits, the files are read at once.
+        std::fs::write(&r, "alpha\nBETA\nnew\n").unwrap();
+        cx.simulate_keystrokes("f5");
+        assert!(!cx.has_pending_prompt());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.diff().unwrap().sections().len(), 1));
+        view.read_with(cx, |view, _| assert_eq!(view.diff().unwrap().rows_total(), 3));
+
+        cx.simulate_keystrokes("f8 alt-left f5");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.dirty(), "the edits are kept"));
+
+        cx.update(|window, cx| view.update(cx, |view, cx| view.reload(Some(View::Hex), window, cx)));
+        assert!(cx.has_pending_prompt(), "another view asks, too");
+        cx.simulate_prompt_answer("Discard");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.dirty());
+            assert_eq!(view.diff().unwrap().view, View::Hex);
+        });
+    }
 
     #[gpui::test]
     fn copy_a_difference_edit_find_undo_and_save(cx: &mut TestAppContext) {
