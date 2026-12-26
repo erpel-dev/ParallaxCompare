@@ -15,6 +15,8 @@ mod merge;
 mod merge_view;
 mod prompt;
 mod root;
+#[cfg(test)]
+mod scroll_bench;
 mod session;
 mod style;
 mod text_view;

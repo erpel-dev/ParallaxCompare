@@ -1684,4 +1684,43 @@ mod ui_tests {
             assert_eq!(paths(view), ["a"]);
         });
     }
+
+    /// 60,000 files in one folder, half only on the left, half different.
+    #[gpui::test]
+    #[ignore = "benchmark"]
+    fn scroll_bench_folder(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for side in ["l", "r"] {
+            std::fs::create_dir_all(dir.path().join(side).join("big")).unwrap();
+        }
+        for i in 0..60_000 {
+            if i % 2 == 1 {
+                std::fs::write(dir.path().join(format!("l/big/f{i}.txt")), "1").unwrap();
+                std::fs::write(dir.path().join(format!("r/big/f{i}.txt")), "22").unwrap();
+            } else {
+                std::fs::write(dir.path().join(format!("l/big/g{i}.txt")), "1").unwrap();
+            }
+        }
+        let p = |s: &str| dir.path().join(s).to_string_lossy().into_owned();
+        let session = Arc::new(Session::open(&p("l"), &p("r")).unwrap());
+        cx.update(style::init);
+        let (view, cx) = cx.add_window_view(|_, cx| FolderView::new(session, cx));
+        // The compare runs on its own threads.
+        for _ in 0..600 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| matches!(view.progress, Progress::Done)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cx.executor().advance_clock(std::time::Duration::from_millis(100));
+        }
+        // Trees this large stay closed after a compare: open the folder.
+        view.update(cx, |view, cx| view.toggle(0, None, cx));
+        cx.run_until_parked();
+        let rows = view.read_with(cx, |view, _| view.rows.len());
+        assert!(rows > 60_000, "{rows} rows");
+        crate::scroll_bench::run(cx, "folder", |cx| {
+            view.read_with(cx, |view, _| -f32::from(view.scroll.0.borrow().base_handle.offset().y))
+        });
+    }
 }

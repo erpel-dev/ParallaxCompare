@@ -1846,4 +1846,51 @@ mod ui_tests {
         cx.run_until_parked();
         assert_eq!(view.read_with(cx, |view, _| view.image_mode), ImageMode::Difference);
     }
+
+    /// 50,000 lines of C: a changed line every 10, an added one every 37.
+    #[gpui::test]
+    #[ignore = "benchmark"]
+    fn scroll_bench_text(cx: &mut TestAppContext) {
+        let words = ["let", "const", "value", "return", "if", "else", "for", "while", "result", "index", "count"];
+        let line = |n: usize, variant: usize| {
+            let mut t = "    ".repeat(n % 4);
+            for i in 0..6 + n % 7 {
+                t.push_str(words[(n * 7 + i * 3 + variant) % words.len()]);
+                t.push_str(if i % 3 == 2 { "(" } else { " " });
+            }
+            t + &format!("{n}); // line {n}\n")
+        };
+        let (mut l, mut r) = (String::new(), String::new());
+        for n in 0..50_000 {
+            if n % 37 == 5 {
+                r.push_str(&line(n, 0));
+                continue;
+            }
+            l.push_str(&line(n, 0));
+            r.push_str(&line(n, usize::from(n % 10 == 3)));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (lp, rp) = (dir.path().join("l.c"), dir.path().join("r.c"));
+        std::fs::write(&lp, l).unwrap();
+        std::fs::write(&rp, r).unwrap();
+        let session = Arc::new(Session::open(&lp.to_string_lossy(), &rp.to_string_lossy()).unwrap());
+        cx.update(|cx| style::init(cx));
+        let (view, cx) = cx.add_window_view(|_, cx| TextView::new(session, String::new(), "l ↔ r".into(), false, cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.diff().is_some_and(|d| d.sections().len() > 5000)));
+        crate::scroll_bench::run(cx, "text", |cx| {
+            view.read_with(cx, |view, _| -f32::from(view.scroll.0.borrow().base_handle.offset().y))
+        });
+        // The rows of one screen, as render_rows asks for them each frame, once highlighted.
+        view.update(cx, |view, _| {
+            let State::Ready(loaded) = &mut view.state else { panic!("not loaded") };
+            let diff = &mut loaded.diff;
+            let _ = diff.rows(0, 3000);
+            let t = std::time::Instant::now();
+            for start in (0..2000).step_by(2) {
+                std::hint::black_box(diff.rows(start, 45));
+            }
+            println!("text    FileDiff::rows: {:.3} ms per 45-row screen", t.elapsed().as_secs_f64() * 1000.0 / 1000.0);
+        });
+    }
 }

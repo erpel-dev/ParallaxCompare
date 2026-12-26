@@ -374,7 +374,7 @@ fn avi_stream(strl: &[u8]) -> Option<Track> {
                     _ => "Other",
                 }
                 .to_string();
-                rate = (scale > 0).then(|| rt as f64 / scale as f64);
+                rate = (scale > 0).then_some(rt as f64 / scale as f64);
             }
             b"strf" if t.kind == "Video" => {
                 let mut r = Cur::new(c.body);
