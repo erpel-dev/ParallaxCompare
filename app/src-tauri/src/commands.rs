@@ -26,6 +26,8 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::latest::Latest;
+
 pub(crate) type CmdResult<T> = Result<T, String>;
 
 #[derive(Serialize)]
@@ -149,8 +151,9 @@ struct Session {
     control: Mutex<Arc<Control>>,
     /// The running copy or delete, for cancelling it.
     op: Mutex<Arc<Progress>>,
-    /// Watches local sides for changes made outside the app.
-    watcher: Mutex<Option<Watcher>>,
+    /// Watches local sides for changes made outside the app. Each setup runs in the
+    /// background; only the latest one started knows the excludes in force.
+    watcher: Mutex<Latest<Watcher>>,
     /// The excludes of the last compare: changes there are not reported.
     excludes: Arc<RwLock<Excludes>>,
     exclude_patterns: Mutex<Vec<String>>,
@@ -162,7 +165,7 @@ struct Session {
 impl Session {
     /// Marks `paths` as written by the app, so the watcher does not report them back.
     fn writing(&self, paths: &[String]) -> Option<WriteGuard> {
-        self.watcher.lock().as_ref().map(|w| w.writing(paths))
+        self.watcher.lock().get().map(|w| w.writing(paths))
     }
 }
 
@@ -572,6 +575,7 @@ fn start_watching(app: AppHandle, id: u64, session: &Arc<Session>) {
     if roots.iter().all(Option::is_none) {
         return;
     }
+    let run = session.watcher.lock().start();
     let weak = Arc::downgrade(session);
     let excludes = session.excludes.clone();
     std::thread::spawn(move || {
@@ -596,7 +600,8 @@ fn start_watching(app: AppHandle, id: u64, session: &Arc<Session>) {
             Ok(watcher) => {
                 // The session may have been closed meanwhile.
                 if let Some(session) = weak.upgrade() {
-                    *session.watcher.lock() = Some(watcher);
+                    let unused = session.watcher.lock().finish(run, watcher);
+                    drop(unused);
                 }
             }
             // Watching is a convenience: without it, F5 still compares again.
@@ -614,7 +619,8 @@ pub async fn close_session(state: State<'_, AppState>, id: u64) -> CmdResult<()>
     if let Some(session) = session {
         session.control.lock().cancel.store(true, Ordering::Relaxed);
         blocking(move || {
-            session.watcher.lock().take();
+            let watcher = session.watcher.lock().close();
+            drop(watcher);
             drop(session);
             Ok(())
         })

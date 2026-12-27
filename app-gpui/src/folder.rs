@@ -165,6 +165,9 @@ struct OptionsPanel {
 pub struct FolderView {
     verified: Option<Cue<(Side, HashSet<String>)>>,
     operation: u64,
+    /// Compares started so far. What a refresh or an opened folder read before the
+    /// latest one is older than the tree that one makes, and must not go into it.
+    compares: u64,
     session: Arc<Session>,
     options: CompareOptions,
     focus: FocusHandle,
@@ -297,6 +300,7 @@ impl FolderView {
             focus: cx.focus_handle(),
             verified: None,
             operation: 0,
+            compares: 0,
             progress: Progress::Done,
             root: None,
             summary: Summary::default(),
@@ -324,6 +328,7 @@ impl FolderView {
     /// previous result, if any, until the new one is there.
     pub fn run(&mut self, cx: &mut Context<Self>) {
         self.operation += 1;
+        self.compares += 1;
         self.verified = None;
         if let Progress::Comparing { control, .. } = &self.progress {
             control.cancel.store(true, Ordering::Relaxed);
@@ -455,9 +460,14 @@ impl FolderView {
             let outer = outer.clone();
             async move { session.refresh(&outer, &options) }
         });
+        let compare = self.compares;
         cx.spawn(async move |this, cx| {
             let nodes = work.await;
             let _ = this.update(cx, |this, cx| {
+                // Everything was compared again since, perhaps with other options.
+                if compare != this.compares {
+                    return;
+                }
                 if let Some(root) = &mut this.root {
                     session::apply_refresh(root, &outer, nodes);
                     this.summary = session::summarize(root, this.summary.elapsed_ms);
@@ -582,34 +592,44 @@ impl FolderView {
             cx.notify();
             return;
         }
-        let unexpanded = self.root.as_ref().and_then(|r| tree::find(r, &row.path)).is_some_and(Node::unexpanded);
+        self.expand(row.path, cx);
+    }
+
+    /// Opens a folder, comparing its entries first where that is still to be done.
+    fn expand(&mut self, path: String, cx: &mut Context<Self>) {
+        let unexpanded = self.root.as_ref().and_then(|r| tree::find(r, &path)).is_some_and(Node::unexpanded);
         if !unexpanded {
-            self.expanded.insert(row.path);
+            self.expanded.insert(path);
             self.rebuild();
             cx.notify();
             return;
         }
-        if !self.loading.insert(row.path.clone()) {
+        if !self.loading.insert(path.clone()) {
             return;
         }
-        let (session, options, path) = (self.session.clone(), self.options.clone(), row.path.clone());
+        let (session, options, compare) = (self.session.clone(), self.options.clone(), self.compares);
+        let target = path.clone();
         let work = cx.background_executor().spawn(async move {
-            compare::compare_path(&session.left, &session.right, &path, &options, &Control::default())
+            compare::compare_path(&session.left, &session.right, &target, &options, &Control::default())
                 .map(|r| r.root)
                 .map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
             let fresh = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.loading.remove(&row.path);
+                this.loading.remove(&path);
+                // Everything was compared again since: the folder opens as it is now.
+                if compare != this.compares {
+                    return this.expand(path, cx);
+                }
                 match fresh {
                     Ok(node) => {
                         if let Some(root) = &mut this.root {
-                            tree::replace(root, &row.path, Some(node));
+                            tree::replace(root, &path, Some(node));
                         }
-                        this.expanded.insert(row.path);
+                        this.expanded.insert(path);
                     }
-                    Err(e) => this.message = Some(format!("{}: {e}", row.path).into()),
+                    Err(e) => this.message = Some(format!("{path}: {e}").into()),
                 }
                 this.rebuild();
                 cx.notify();
@@ -1661,6 +1681,43 @@ mod ui_tests {
             let last = view.rows.len() - 1;
             view.select(last, true, cx);
             assert_eq!(selected(view), ["b", "b/new.txt", "only-left.txt"]);
+        });
+    }
+
+    /// A refresh and an opened folder read with the options before are not put into
+    /// the tree of a compare started since, whichever ends first.
+    #[gpui::test(iterations = 30)]
+    fn older_results_stay_out_of_a_newer_tree(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for (side, text) in [("l", "a\nb\n"), ("r", "a\r\nb\r\n")] {
+            std::fs::create_dir_all(dir.path().join(side).join("sub")).unwrap();
+            std::fs::write(dir.path().join(side).join("x.txt"), text).unwrap();
+            std::fs::write(dir.path().join(side).join("sub/y.txt"), text).unwrap();
+        }
+        let p = |s: &str| dir.path().join(s).to_string_lossy().into_owned();
+        let session = Arc::new(Session::open(&p("l"), &p("r")).unwrap());
+        cx.update(style::init);
+        let (view, cx) = cx.add_window_view(|_, cx| FolderView::new(session, cx));
+        cx.run_until_parked();
+        let status = |view: &FolderView, path: &str| tree::find(view.root.as_ref().unwrap(), path).unwrap().status;
+        view.update(cx, |view, cx| {
+            assert_eq!([status(view, "x.txt"), status(view, "sub/y.txt")], [Status::Similar; 2]);
+            // As a closed archive is: compared once it is opened.
+            view.expanded.clear();
+            let mut closed = tree::find(view.root.as_ref().unwrap(), "sub").unwrap().clone();
+            closed.set_unexpanded(true);
+            tree::replace(view.root.as_mut().unwrap(), "sub", Some(closed));
+            view.rebuild();
+            let row = view.rows.iter().position(|r| r.path == "sub").unwrap();
+            view.refresh_paths(vec!["x.txt".into()], cx);
+            view.toggle(row, Some(true), cx);
+            view.set_option(|o| o.ignore_line_endings = false, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!([status(view, "x.txt"), status(view, "sub/y.txt")], [Status::Different; 2]);
+            assert_eq!(paths(view), ["sub", "sub/y.txt", "x.txt"], "the folder is open all the same");
+            assert!(view.loading.is_empty());
         });
     }
 

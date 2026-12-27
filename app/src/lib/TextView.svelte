@@ -82,6 +82,9 @@
 
   let options = $state(defaultDiffOptions());
   let syntaxOverride = $state<string>("");
+  /** The view and grammar of the diff on screen: the two above say what was asked for,
+   *  and go back to these when it could not be loaded. */
+  let loadedWith: { view: View; syntaxOverride: string } | null = null;
   let view = $state<View | null>(null);
   /** Files chosen for views that need one: FlatBuffers schemas or firmware symbols. */
   let companions = $state<[string | null, string | null]>([null, null]);
@@ -682,8 +685,9 @@
     changedOnDisk = false;
     problems = [null, null];
     const top = viewport?.scrollTop ?? 0;
+    const syntax = syntaxOverride;
     try {
-      const comparison = await api.openFileDiff(session.id, path, $state.snapshot(options), syntaxOverride || null, view, $state.snapshot(companions), $state.snapshot(arxml));
+      const comparison = await api.openFileDiff(session.id, path, $state.snapshot(options), syntax || null, view, $state.snapshot(companions), $state.snapshot(arxml));
       // The tab was closed or loaded again meanwhile: nothing shows this diff.
       if (destroyed || run !== loads) {
         api.closeFileDiff(comparison.id);
@@ -693,6 +697,7 @@
       const sameView = info?.view === comparison.view;
       info = comparison;
       view = info.view;
+      loadedWith = { view: info.view, syntaxOverride: syntax };
       dirty = [false, false];
       canUndo = canRedo = false;
       editor.reset();
@@ -716,7 +721,10 @@
       }
       if (findOpen && findQuery) runSearch(keepPosition);
     } catch (e) {
-      if (run === loads && !destroyed) error = String(e);
+      if (run === loads && !destroyed) {
+        error = String(e);
+        if (loadedWith) ({ view, syntaxOverride } = loadedWith);
+      }
     } finally {
       if (run === loads) loading = false;
     }
@@ -1516,6 +1524,7 @@
       return;
     }
     const id = info.id;
+    if (loadedWith) loadedWith.syntaxOverride = syntaxOverride;
     enqueue(() => api.updateDiff(id, $state.snapshot(options), syntaxOverride || null), false).then(applyEdit);
   }
 

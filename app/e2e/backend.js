@@ -153,6 +153,8 @@
 
   const calls = [];
   const heldSyntax = [];
+  /** Commands the test answers itself, in the order it likes: their calls so far. */
+  const byTest = {};
   const commands = {
     syntax_engine: ({ engine }) => ({ name: engine === "builtin" ? "weave" : engine, version: "1" }),
     merge_info: () => merge(),
@@ -370,6 +372,7 @@
     convertFileSrc: (path) => path,
     async invoke(command, args = {}) {
       calls.push({ command, args });
+      if (byTest[command]) return new Promise((resolve, reject) => byTest[command].push({ args, resolve, reject }));
       if (command in commands) return structuredClone(await commands[command](args));
       if (command === "plugin:event|listen") {
         listeners.set(args.event, [...(listeners.get(args.event) ?? []), args.handler]);
@@ -381,6 +384,11 @@
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__backend = {
     calls,
+    takeOver: (command) => void (byTest[command] ??= []),
+    handBack: (command) => void delete byTest[command],
+    taken: (command) => byTest[command].map((c) => c.args),
+    answer: (command, call, value) => byTest[command][call].resolve(value),
+    fail: (command, call, message) => byTest[command][call].reject(message),
     count: (name) => calls.filter((c) => c.command === name).length,
     emit(event, payload) {
       for (const handler of listeners.get(event) ?? []) window["_" + handler]({ event, payload });

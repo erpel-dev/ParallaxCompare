@@ -57,17 +57,22 @@ class SyntaxMergeSettings {
     if (again || !this.checked || this.checkedFor !== key) {
       this.checkedFor = key;
       this.found = null;
-      this.checked = api.syntaxEngine(this.engine, this.program).then(
+      this.problem = "";
+      // An answer that comes after another choice was made says nothing about it:
+      // whoever waits for it gets the answer for the choice in force.
+      const mine: Promise<SyntaxEngine | null> = api.syntaxEngine(this.engine, this.program).then(
         (info) => {
+          if (this.checked !== mine) return this.detect();
           this.found = info;
-          this.problem = "";
           return info;
         },
         (e) => {
+          if (this.checked !== mine) return this.detect();
           this.problem = String(e);
           return null;
         },
       );
+      this.checked = mine;
     }
     return this.checked;
   }

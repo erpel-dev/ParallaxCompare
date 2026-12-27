@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::{AppState, CmdResult, blocking, err};
+use crate::latest::Latest;
 
 /// The files of a merge given on the command line, as `git mergetool` passes them.
 #[derive(Debug, Clone, Default)]
@@ -45,7 +46,8 @@ pub struct MergeTab {
     /// (`None`: it did not exist), to notice when something else wrote it since.
     on_disk: Option<u64>,
     /// What the syntax-aware merge offered, and its whole result when that is offered as a whole.
-    structured: Option<(StructuredView, Option<String>)>,
+    /// With another engine chosen while one runs, the latest choice counts.
+    structured: Latest<(StructuredView, Option<String>)>,
 }
 
 /// The syntax-aware merge of a merge tab.
@@ -134,7 +136,7 @@ impl MergeTab {
             git_result: self.git_result.is_some(),
             startup: self.startup,
             repo: self.repo.as_ref().map(|(w, p)| (w.display().to_string(), p.clone())),
-            structured: self.structured.as_ref().map(|s| s.0.clone()),
+            structured: self.structured.get().map(|s| s.0.clone()),
             suggestions: s
                 .conflicts()
                 .iter()
@@ -143,6 +145,27 @@ impl MergeTab {
             encoding: s.result().encoding,
             changed: changed.map(|l| l as u32),
         }
+    }
+
+    /// Offers what run `run` of the syntax-aware merge made (`None`: the engine declined
+    /// the file), unless a newer run was started.
+    fn offer_structured(&mut self, run: u64, engine: String, text: Option<&str>) {
+        if !self.structured.is_latest(run) {
+            return;
+        }
+        let offer = self.session.offer_syntax(text);
+        let view = match offer.outcome {
+            None => StructuredView { engine, declined: true, ..Default::default() },
+            Some(outcome) => StructuredView {
+                engine,
+                solved: outcome.solved,
+                narrowed: outcome.narrowed,
+                conflicts: outcome.conflicts,
+                whole: offer.whole.is_some(),
+                declined: false,
+            },
+        };
+        let _ = self.structured.finish(run, (view, offer.whole));
     }
 
     fn edited(&mut self, line: Option<usize>) {
@@ -208,7 +231,7 @@ fn new_tab(
         startup,
         repo,
         on_disk,
-        structured: None,
+        structured: Latest::default(),
     })
 }
 
@@ -456,6 +479,7 @@ pub async fn merge_structured(
 ) -> CmdResult<MergeInfo> {
     let tab = merge(&state, id)?;
     blocking(move || {
+        let run = tab.lock().structured.start();
         let e = self::engine(&engine, mergiraf)?;
         // The lock is not held while the engine runs.
         let (base, local, remote, name, labels) = {
@@ -472,19 +496,7 @@ pub async fn merge_structured(
         let out =
             e.merge_text(&base, &local, &remote, &name.to_string_lossy(), labels, MERGIRAF_TIMEOUT).map_err(err)?;
         let mut t = tab.lock();
-        let offer = t.session.offer_syntax(out.as_ref().map(|(text, _)| text.as_str()));
-        let view = match offer.outcome {
-            None => StructuredView { engine: e.name(), declined: true, ..Default::default() },
-            Some(outcome) => StructuredView {
-                engine: e.name(),
-                solved: outcome.solved,
-                narrowed: outcome.narrowed,
-                conflicts: outcome.conflicts,
-                whole: offer.whole.is_some(),
-                declined: false,
-            },
-        };
-        t.structured = Some((view, offer.whole));
+        t.offer_structured(run, e.name(), out.as_ref().map(|(text, _)| text.as_str()));
         Ok(t.info(id, None))
     })
     .await
@@ -496,7 +508,7 @@ pub async fn merge_use_structured_result(state: State<'_, AppState>, id: u64) ->
     let tab = merge(&state, id)?;
     blocking(move || {
         let mut tab = tab.lock();
-        let text = tab.structured.as_ref().and_then(|s| s.1.clone()).ok_or("There is no whole result to take.")?;
+        let text = tab.structured.get().and_then(|s| s.1.clone()).ok_or("There is no whole result to take.")?;
         tab.session.replace_all(&text);
         tab.edited(Some(0));
         Ok(tab.info(id, Some(0)))
@@ -742,5 +754,24 @@ mod tests {
         let tab = tab(&utf16("\u{feff}a\r\nb\r\nC\r\n")).unwrap();
         assert!(tab.session.is_clean());
         assert_eq!(tab.session.result().encode().unwrap(), utf16("\u{feff}A\r\nb\r\nC\r\n"));
+    }
+
+    /// Another engine was chosen while the first still ran: what the first one makes
+    /// of the merge is dropped, also when it is ready last.
+    #[test]
+    fn an_overtaken_syntax_merge_is_not_offered() {
+        let labels = ["local".to_string(), "base".to_string(), "remote".to_string()];
+        let mut tab =
+            new_tab(b"a\nb\nc\n", b"a\nB\nc\n", b"a\nX\nc\n", "out.txt".into(), labels, None, false, None).unwrap();
+        let (old, new) = (tab.structured.start(), tab.structured.start());
+        tab.offer_structured(new, "new".into(), Some("a\nnew\nc\n"));
+        let offered = |tab: &MergeTab| {
+            let info = tab.info(1, None);
+            (info.structured.unwrap().engine, info.suggestions)
+        };
+        let expected = ("new".to_string(), vec![(tab.session.conflicts()[0].block, "new\n".to_string())]);
+        assert_eq!(offered(&tab), expected);
+        tab.offer_structured(old, "old".into(), Some("a\nold\nc\n"));
+        assert_eq!(offered(&tab), expected);
     }
 }

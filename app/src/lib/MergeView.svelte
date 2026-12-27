@@ -67,8 +67,9 @@
   let queue: Promise<unknown> = Promise.resolve();
 
   // The syntax-aware merge (built in, or mergiraf), unless it is turned off.
-  let structuredRunning = $state(false);
-  let structuredError = $state("");
+  /** The latest run of the syntax-aware merge; one started before it no longer counts. */
+  type StructuredRun = { run: number } & ({ name: "idle" | "running" } | { name: "failed"; error: string });
+  let structured = $state.raw<StructuredRun>({ run: 0, name: "idle" });
   let syntaxMenu = $state(false);
   /** The syntax-aware result shown: from the engine chosen now, not one chosen before. */
   const active = $derived(
@@ -244,19 +245,19 @@
 
   /** Asks the syntax-aware merge for solutions, in the background; the line merge stays as it is. */
   async function runStructured(again = false) {
-    structuredError = "";
+    const run = structured.run + 1;
+    structured = { run, name: "idle" };
     const found = await syntaxMerge.detect(again);
-    if (!found || !info || destroyed) return;
+    if (!found || !info || destroyed || run !== structured.run) return;
     const id = info.id;
-    structuredRunning = true;
+    structured = { run, name: "running" };
     try {
       await api.mergeStructured(id, syntaxMerge.engine, syntaxMerge.program);
       // Read back in order with any edit made meanwhile.
-      if (!destroyed) await change(() => api.mergeInfo(id));
+      if (!destroyed && run === structured.run) await change(() => api.mergeInfo(id));
+      if (run === structured.run) structured = { run, name: "idle" };
     } catch (e) {
-      structuredError = String(e);
-    } finally {
-      structuredRunning = false;
+      if (run === structured.run) structured = { run, name: "failed", error: String(e) };
     }
   }
 
@@ -274,8 +275,8 @@
 
   function settingsChanged() {
     syntaxMerge.save();
-    structuredError = "";
     if (syntaxMerge.enabled) runStructured(true);
+    else structured = { run: structured.run + 1, name: "idle" };
   }
 
   function goTo(block: number) {
@@ -774,7 +775,7 @@
         onclick={() => (syntaxMenu = !syntaxMenu)}
         aria-expanded={syntaxMenu}
         title="Merge by the syntax of the file where lines conflict"
-      >✦ Syntax-aware{structuredRunning ? " …" : ""} ▾</button>
+      >✦ Syntax-aware{structured.name === "running" ? " …" : ""} ▾</button>
       {#if syntaxMenu}
         <div class="menu" role="dialog" aria-label="Syntax-aware merging">
           <p class="note">Solutions for conflicts, from merging by the syntax of the file (struct fields, imports, keys) where lines conflict. They are offered, never applied by themselves.</p>
@@ -801,7 +802,7 @@
           <p class="status">
             {#if !syntaxMerge.enabled}
               Off: conflicts are merged by lines only.
-            {:else if structuredRunning}
+            {:else if structured.name === "running"}
               Merging with {syntaxMerge.found?.name ?? "the syntax-aware merge"}…
             {:else if syntaxMerge.problem}
               {syntaxMerge.problem}
@@ -817,7 +818,7 @@
             <p class="note">mergiraf (GPL-3.0) is run as a separate program, never bundled: <code>cargo install mergiraf</code> or your system's package.</p>
           {/if}
           <div class="row">
-            <button onclick={() => runStructured(true)} disabled={!syntaxMerge.enabled || structuredRunning}>Run again</button>
+            <button onclick={() => runStructured(true)} disabled={!syntaxMerge.enabled || structured.name === "running"}>Run again</button>
             <button onclick={() => (syntaxMenu = false)}>Close</button>
           </div>
         </div>
@@ -842,7 +843,7 @@
       <button onclick={useGitResult}>Start from Git's result</button>
     </div>
   {/if}
-  {#if structuredError && syntaxMerge.enabled}<div class="banner warn">Syntax-aware merge: {structuredError}</div>{/if}
+  {#if structured.name === "failed" && syntaxMerge.enabled}<div class="banner warn">Syntax-aware merge: {structured.error}</div>{/if}
   {#if info?.structured?.whole && active}
     <div class="banner warn">
       {#if info.stats.conflicts === 0 && info.structured.conflicts > 0}
