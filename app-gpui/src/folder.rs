@@ -8,7 +8,7 @@
 //! same core call as the Tauri app's `expand` command. Copy, delete and changes
 //! on disk refresh only the paths they touch, as `refresh_paths` does.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -162,12 +162,59 @@ struct OptionsPanel {
     excludes: Entity<TextInput>,
 }
 
+/// When the parts of the tree were read, to tell which of two results is newer: a
+/// slow one may arrive after one that was started later.
+#[derive(Default)]
+struct Reads {
+    started: u64,
+    /// The read behind each path put into the tree since the latest compare, and
+    /// that compare as the one behind everything (`""`).
+    shown: HashMap<String, u64>,
+}
+
+impl Reads {
+    fn start(&mut self) -> u64 {
+        self.started += 1;
+        self.started
+    }
+
+    /// Begins a compare of everything. It counts from now on: what was read before
+    /// is out of date, even while the old tree is still shown.
+    fn start_all(&mut self) -> u64 {
+        let read = self.start();
+        self.shown = HashMap::from([(String::new(), read)]);
+        read
+    }
+
+    /// Whether `path`, or a part of it, was read later than `read` already.
+    fn overtaken(&self, path: &str, read: u64) -> bool {
+        self.shown.iter().any(|(shown, &by)| by > read && (within(path, shown) || within(shown, path)))
+    }
+
+    /// Whether everything was compared again after `read` started.
+    fn all_since(&self, read: u64) -> bool {
+        self.shown.get("").is_some_and(|&by| by > read)
+    }
+
+    fn put(&mut self, path: &str, read: u64) {
+        self.shown.insert(path.to_string(), read);
+    }
+
+    /// The paths read after `read` started.
+    fn since(&self, read: u64) -> Vec<String> {
+        self.shown.iter().filter(|&(_, &by)| by > read).map(|(path, _)| path.clone()).collect()
+    }
+}
+
+/// Whether `path` is `dir` or lies in it.
+fn within(path: &str, dir: &str) -> bool {
+    dir.is_empty() || path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 pub struct FolderView {
     verified: Option<Cue<(Side, HashSet<String>)>>,
     operation: u64,
-    /// Compares started so far. What a refresh or an opened folder read before the
-    /// latest one is older than the tree that one makes, and must not go into it.
-    compares: u64,
+    reads: Reads,
     session: Arc<Session>,
     options: CompareOptions,
     focus: FocusHandle,
@@ -300,7 +347,7 @@ impl FolderView {
             focus: cx.focus_handle(),
             verified: None,
             operation: 0,
-            compares: 0,
+            reads: Reads::default(),
             progress: Progress::Done,
             root: None,
             summary: Summary::default(),
@@ -328,7 +375,7 @@ impl FolderView {
     /// previous result, if any, until the new one is there.
     pub fn run(&mut self, cx: &mut Context<Self>) {
         self.operation += 1;
-        self.compares += 1;
+        let read = self.reads.start_all();
         self.verified = None;
         if let Progress::Comparing { control, .. } = &self.progress {
             control.cancel.store(true, Ordering::Relaxed);
@@ -386,6 +433,11 @@ impl FolderView {
                         }
                         this.rebuild();
                         this.start_watching(cx);
+                        // Refreshed in the old tree meanwhile; the compare may have been there before.
+                        let newer = this.reads.since(read);
+                        if !newer.is_empty() {
+                            this.refresh_paths(newer, cx);
+                        }
                     }
                     Err(e) => this.progress = Progress::Failed(e),
                 }
@@ -460,13 +512,19 @@ impl FolderView {
             let outer = outer.clone();
             async move { session.refresh(&outer, &options) }
         });
-        let compare = self.compares;
+        let read = self.reads.start();
         cx.spawn(async move |this, cx| {
             let nodes = work.await;
             let _ = this.update(cx, |this, cx| {
-                // Everything was compared again since, perhaps with other options.
-                if compare != this.compares {
-                    return;
+                if outer.iter().any(|p| this.reads.overtaken(p, read)) {
+                    // A compare of everything covers it; else only a part may be up to date.
+                    if this.reads.all_since(read) {
+                        return;
+                    }
+                    return this.refresh(paths, copy, cx);
+                }
+                for path in &outer {
+                    this.reads.put(path, read);
                 }
                 if let Some(root) = &mut this.root {
                     session::apply_refresh(root, &outer, nodes);
@@ -607,7 +665,7 @@ impl FolderView {
         if !self.loading.insert(path.clone()) {
             return;
         }
-        let (session, options, compare) = (self.session.clone(), self.options.clone(), self.compares);
+        let (session, options, read) = (self.session.clone(), self.options.clone(), self.reads.start());
         let target = path.clone();
         let work = cx.background_executor().spawn(async move {
             compare::compare_path(&session.left, &session.right, &target, &options, &Control::default())
@@ -618,12 +676,13 @@ impl FolderView {
             let fresh = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.loading.remove(&path);
-                // Everything was compared again since: the folder opens as it is now.
-                if compare != this.compares {
+                // Compared again since: the folder opens as it is now.
+                if this.reads.overtaken(&path, read) {
                     return this.expand(path, cx);
                 }
                 match fresh {
                     Ok(node) => {
+                        this.reads.put(&path, read);
                         if let Some(root) = &mut this.root {
                             tree::replace(root, &path, Some(node));
                         }
@@ -1718,6 +1777,63 @@ mod ui_tests {
             assert_eq!([status(view, "x.txt"), status(view, "sub/y.txt")], [Status::Different; 2]);
             assert_eq!(paths(view), ["sub", "sub/y.txt", "x.txt"], "the folder is open all the same");
             assert!(view.loading.is_empty());
+        });
+    }
+
+    /// Two folders with a file that is similar or different, by the option for line endings.
+    fn line_endings(cx: &mut TestAppContext) -> (tempfile::TempDir, Entity<FolderView>, &mut gpui::VisualTestContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for (side, text) in [("l", "a\nb\n"), ("r", "a\r\nb\r\n")] {
+            std::fs::create_dir_all(dir.path().join(side).join("sub")).unwrap();
+            std::fs::write(dir.path().join(side).join("sub/x.txt"), text).unwrap();
+            std::fs::write(dir.path().join(side).join("sub/y.txt"), text).unwrap();
+        }
+        let p = |s: &str| dir.path().join(s).to_string_lossy().into_owned();
+        let session = Arc::new(Session::open(&p("l"), &p("r")).unwrap());
+        cx.update(style::init);
+        let (view, cx) = cx.add_window_view(|_, cx| FolderView::new(session, cx));
+        cx.run_until_parked();
+        (dir, view, cx)
+    }
+
+    fn status_of(view: &FolderView, path: &str) -> Status {
+        tree::find(view.root.as_ref().unwrap(), path).unwrap().status
+    }
+
+    /// Of refreshes that overlap, the one that read last counts, whichever ends first.
+    /// The option stands for the files having changed in between.
+    #[gpui::test(iterations = 40)]
+    fn the_latest_refresh_counts(cx: &mut TestAppContext) {
+        for (older, newer) in [("sub/x.txt", "sub/x.txt"), ("sub", "sub/x.txt"), ("sub/x.txt", "sub")] {
+            let (_dir, view, cx) = line_endings(cx);
+            view.update(cx, |view, cx| {
+                assert_eq!(status_of(view, "sub/x.txt"), Status::Similar);
+                view.refresh_paths(vec![older.into()], cx);
+                view.options.ignore_line_endings = false;
+                view.refresh_paths(vec![newer.into()], cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(status_of(view, "sub/x.txt"), Status::Different, "{older}, {newer}")
+            });
+        }
+    }
+
+    /// What a refresh read while everything was being compared is newer than that.
+    #[gpui::test(iterations = 40)]
+    fn a_refresh_during_a_compare_is_kept(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = line_endings(cx);
+        view.update(cx, |view, cx| {
+            view.run(cx);
+            view.options.ignore_line_endings = false;
+            view.refresh_paths(vec!["sub/x.txt".into()], cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                [status_of(view, "sub/x.txt"), status_of(view, "sub/y.txt")],
+                [Status::Different, Status::Similar]
+            );
         });
     }
 

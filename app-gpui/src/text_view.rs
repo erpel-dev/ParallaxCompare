@@ -38,13 +38,21 @@ pub enum TextEvent {
 
 struct Loaded {
     diff: FileDiff,
+    /// The view asked for (`None`: the one that fits the files), which F5 asks for again.
+    requested: Option<View>,
     /// Left, right and the mask of differing pixels, for the image compare.
     images: [Option<Arc<Image>>; 3],
 }
 
 enum State {
-    Loading,
+    /// The view asked for, and what was on screen `before`, which comes back when the
+    /// files cannot be read.
+    Loading {
+        requested: Option<View>,
+        before: Option<Box<Loaded>>,
+    },
     Ready(Box<Loaded>),
+    /// Nothing could be read yet.
     Failed(String),
 }
 
@@ -104,13 +112,16 @@ pub struct TextView {
     title: SharedString,
     focus: FocusHandle,
     state: State,
+    /// Loads started so far: only the latest one counts.
+    loads: u64,
+    /// Why the files could not be read again; what is on screen is from before.
+    problem: Option<SharedString>,
     scroll: UniformListScrollHandle,
     /// The difference (section) last jumped to.
     current: Option<usize>,
     /// Opened from a folder comparison, so there is a way back.
     can_go_back: bool,
     opened_in: Option<f32>,
-    requested: Option<View>,
     options: DiffOptions,
     selection: Option<Selection>,
     editing: Option<(Side, u32, Entity<TextInput>)>,
@@ -165,12 +176,13 @@ impl TextView {
             path,
             title,
             focus: cx.focus_handle(),
-            state: State::Loading,
+            state: State::Loading { requested: None, before: None },
+            loads: 0,
+            problem: None,
             scroll: UniformListScrollHandle::new(),
             current: None,
             can_go_back,
             opened_in: None,
-            requested: None,
             options: DiffOptions::default(),
             selection: None,
             editing: None,
@@ -183,27 +195,43 @@ impl TextView {
             blink_right: false,
             _subscriptions: Vec::new(),
         };
-        view.load(cx);
+        view.load(None, cx);
         view
     }
 
     /// Opens the files (again) in the requested view, on a background thread.
-    fn load(&mut self, cx: &mut Context<Self>) {
+    fn load(&mut self, requested: Option<View>, cx: &mut Context<Self>) {
         self.cue = None;
+        self.problem = None;
+        let before = match std::mem::replace(&mut self.state, State::Loading { requested, before: None }) {
+            State::Ready(shown) => Some(shown),
+            State::Loading { before, .. } => before,
+            State::Failed(_) => None,
+        };
+        self.state = State::Loading { requested, before };
+        self.loads += 1;
+        let load = self.loads;
         let started = Instant::now();
-        let (session, path, requested, options) =
-            (self.session.clone(), self.path.clone(), self.requested, self.options);
+        let (session, path, options) = (self.session.clone(), self.path.clone(), self.options);
         let work =
             cx.background_executor().spawn(async move { session::open_file(&session, &path, requested, options) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.opened_in = Some(started.elapsed().as_secs_f32());
-                this.current = None;
-                this.selection = None;
-                this.editing = None;
-                this.state = match result {
-                    Ok(diff) => {
+                if load != this.loads {
+                    return;
+                }
+                let State::Loading { before, .. } = &mut this.state else { return };
+                this.state = match (result, before.take()) {
+                    (Ok(mut diff), _) => {
+                        // Others were chosen while the files were read.
+                        if this.options != options {
+                            diff.set_options(this.options);
+                        }
+                        this.opened_in = Some(started.elapsed().as_secs_f32());
+                        this.current = None;
+                        this.selection = None;
+                        this.editing = None;
                         let images = match &diff.image {
                             Some(d) => [
                                 image(d.left.as_ref()),
@@ -212,9 +240,13 @@ impl TextView {
                             ],
                             None => [None, None, None],
                         };
-                        State::Ready(Box::new(Loaded { diff, images }))
+                        State::Ready(Box::new(Loaded { diff, requested, images }))
                     }
-                    Err(e) => State::Failed(e),
+                    (Err(e), Some(shown)) => {
+                        this.problem = Some(format!("The files could not be read again: {e}").into());
+                        State::Ready(shown)
+                    }
+                    (Err(e), None) => State::Failed(e),
                 };
                 this.search(cx);
                 cx.notify();
@@ -426,11 +458,19 @@ impl TextView {
     /// Reads the files again, in another view if one is given.
     fn reload(&mut self, view: Option<View>, window: &mut Window, cx: &mut Context<Self>) {
         self.unless_unsaved(window, cx, move |this, cx| {
-            this.requested = view;
-            this.state = State::Loading;
-            this.load(cx);
+            this.load(view, cx);
             cx.notify();
         });
+    }
+
+    /// Reads the files again in the view on screen, or the one being loaded.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = match &self.state {
+            State::Ready(shown) => shown.requested,
+            State::Loading { requested, .. } => *requested,
+            State::Failed(_) => None,
+        };
+        self.reload(view, window, cx);
     }
 
     /// Runs what drops the edits; with unsaved ones, only once the answer is to discard them.
@@ -609,8 +649,9 @@ impl TextView {
     fn set_options(&mut self, options: DiffOptions, cx: &mut Context<Self>) {
         self.cue = None;
         self.options = options;
-        if let Some(diff) = self.diff_mut() {
-            diff.set_options(options);
+        // Also what comes back if the files cannot be read.
+        if let State::Ready(shown) | State::Loading { before: Some(shown), .. } = &mut self.state {
+            shown.diff.set_options(options);
         }
         self.current = None;
         self.search(cx);
@@ -998,7 +1039,7 @@ impl TextView {
 
     fn status(&self) -> impl IntoElement {
         let text = match &self.state {
-            State::Loading => "Opening…".to_string(),
+            State::Loading { .. } => "Opening…".to_string(),
             State::Failed(e) => format!("Could not open {}: {e}", self.path),
             State::Ready(loaded) if loaded.diff.view == View::Image => {
                 let side = |i: usize| {
@@ -1431,7 +1472,7 @@ impl Render for TextView {
         let viewport = window.viewport_size();
         let mono = style::mono(cx);
         let body = match &self.state {
-            State::Loading => {
+            State::Loading { .. } => {
                 div().flex_1().p_4().text_color(style::muted()).child("Opening the files…").into_any_element()
             }
             State::Failed(e) => div()
@@ -1536,13 +1577,23 @@ impl Render for TextView {
             .on_action(cx.listener(|this, _: &ScrollRight, _, cx| this.scroll_by(80.0, cx)))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(true, cx)))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_selection(false, cx)))
-            .on_action(cx.listener(|this, _: &Refresh, window, cx| this.reload(this.requested, window, cx)))
+            .on_action(cx.listener(|this, _: &Refresh, window, cx| this.refresh(window, cx)))
             .size_full()
             .flex()
             .flex_col()
             .text_color(style::fg())
             .child(self.header(cx))
             .children(find_bar)
+            .when_some(self.problem.clone(), |d, problem| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_size(px(12.))
+                        .text_color(style::status_color(parallax_core::compare::Status::Error))
+                        .child(problem),
+                )
+            })
             .child(body)
             .child(self.status())
             .children(menu)
@@ -1628,6 +1679,116 @@ mod tests {
 mod ui_tests {
     use super::*;
     use gpui::TestAppContext;
+
+    /// The files cannot be read just now: what was on screen stays, edits included.
+    #[gpui::test]
+    fn a_failed_reload_keeps_what_is_on_screen(cx: &mut TestAppContext) {
+        let (dir, view, cx) = open(cx, "[1, 2]\n", "[1, 3]\n");
+        let r = dir.path().join("r.txt");
+        cx.update(|window, cx| window.focus(&view.read(cx).focus));
+        cx.update(|window, cx| view.update(cx, |view, cx| view.reload(Some(View::Hex), window, cx)));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.diff().unwrap().view, View::Hex));
+
+        // Another view: the one on screen stays, and is the one F5 loads again.
+        std::fs::remove_file(&r).unwrap();
+        std::fs::create_dir(&r).unwrap();
+        cx.update(|window, cx| view.update(cx, |view, cx| view.reload(Some(View::Text), window, cx)));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.diff().expect("the diff is still shown").view, View::Hex);
+            assert!(view.problem.is_some(), "and why it is not up to date");
+        });
+        std::fs::remove_dir(&r).unwrap();
+        std::fs::write(&r, "[1, 4]\n").unwrap();
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.diff().unwrap().view, View::Hex);
+            assert!(view.problem.is_none());
+        });
+
+        // Edits given up for a reload that fails are not lost.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.reload(Some(View::Text), window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f8 alt-left");
+        std::fs::remove_file(&r).unwrap();
+        std::fs::create_dir(&r).unwrap();
+        cx.simulate_keystrokes("f5");
+        cx.simulate_prompt_answer("Discard");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.dirty()));
+        cx.simulate_keystrokes("ctrl-z");
+        view.read_with(cx, |view, _| assert!(!view.dirty(), "and can still be undone"));
+    }
+
+    /// Without a diff to fall back on, the error is all there is, until F5 finds the files.
+    #[gpui::test]
+    fn files_that_cannot_be_opened_can_be_tried_again(cx: &mut TestAppContext) {
+        let (dir, view, cx) = open(cx, "a\n", "b\n");
+        let r = dir.path().join("r.txt");
+        std::fs::remove_file(&r).unwrap();
+        std::fs::create_dir(&r).unwrap();
+        let session = view.read_with(cx, |view, _| view.session.clone());
+        let (view, cx) = cx.add_window_view(|_, cx| TextView::new(session, String::new(), "l ↔ r".into(), false, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(matches!(view.state, State::Failed(_))));
+        std::fs::remove_dir(&r).unwrap();
+        std::fs::write(&r, "c\n").unwrap();
+        cx.update(|window, cx| window.focus(&view.read(cx).focus));
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.diff().unwrap().sections().len(), 1));
+    }
+
+    /// Whichever is read first, the latest reload is shown.
+    #[gpui::test(iterations = 30)]
+    fn the_latest_reload_counts(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = open(cx, "a\n", "b\n");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.reload(Some(View::Hex), window, cx);
+                view.reload(Some(View::Text), window, cx);
+            })
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.diff().unwrap().view, View::Text));
+        // F5 while another view is being loaded stays with that one.
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.reload(Some(View::Hex), window, cx);
+                view.refresh(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.diff().unwrap().view, View::Hex));
+    }
+
+    /// An option chosen while the files are read again applies, whether or not they can be read.
+    #[gpui::test]
+    fn options_chosen_during_a_reload_apply(cx: &mut TestAppContext) {
+        let (dir, view, cx) = open(cx, "a\n", "A\n");
+        let r = dir.path().join("r.txt");
+        for (ignore_case, sections) in [(true, 0), (false, 1)] {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.refresh(window, cx);
+                    view.set_options(DiffOptions { ignore_case, ..view.options }, cx);
+                    // Read once more, now with the option from the start.
+                    if !ignore_case {
+                        view.refresh(window, cx);
+                    }
+                })
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| assert_eq!(view.diff().unwrap().sections().len(), sections));
+            // The second time, the files cannot be read.
+            if r.is_file() {
+                std::fs::remove_file(&r).unwrap();
+                std::fs::create_dir(&r).unwrap();
+            }
+        }
+    }
 
     /// F5 and another view read the files again, which would drop the edits.
     #[gpui::test]
@@ -1844,10 +2005,7 @@ mod ui_tests {
             assert!(diff.views.contains(&View::PrettyJson));
         });
         // Pretty-printed, as the view menu picks it, only the case of one value differs.
-        view.update(cx, |view, cx| {
-            view.requested = Some(View::PrettyJson);
-            view.load(cx);
-        });
+        view.update(cx, |view, cx| view.load(Some(View::PrettyJson), cx));
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             let diff = view.diff().unwrap();
@@ -1858,10 +2016,7 @@ mod ui_tests {
         view.update(cx, |view, cx| view.set_options(DiffOptions { ignore_case: true, ..view.options }, cx));
         view.read_with(cx, |view, _| assert!(view.diff().unwrap().sections().is_empty()));
         // The text view shows the bytes as they are.
-        view.update(cx, |view, cx| {
-            view.requested = Some(View::Text);
-            view.load(cx);
-        });
+        view.update(cx, |view, cx| view.load(Some(View::Text), cx));
         cx.run_until_parked();
         view.read_with(cx, |view, _| assert_eq!(view.diff().unwrap().view, View::Text));
     }
