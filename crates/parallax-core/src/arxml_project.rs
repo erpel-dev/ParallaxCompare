@@ -345,7 +345,8 @@ fn merge(tag: &str, a: &Value, b: &Value) -> Option<Value> {
     if a == b {
         return Some(a.clone());
     }
-    let empty = |v: &Value| v.as_str() == Some("");
+    // An element whose content is in another file: nothing in it, or only a line break.
+    let empty = |v: &Value| v.as_str().is_some_and(|s| s.is_empty() || s.contains('\n') && s.trim().is_empty());
     if empty(a) || empty(b) {
         return Some(if empty(a) { b } else { a }.clone());
     }
@@ -432,8 +433,10 @@ fn merge_content(tag: &str, a: &[Value], b: &[Value]) -> Option<Value> {
     }
     let mut out = a.to_vec();
     let known: HashSet<String> = a.iter().map(Value::to_string).collect();
-    // Lists have a plural name and take the items of every part.
-    let list = tag.ends_with('S');
+    // Lists have a plural name and take the items of every part. A named element is no
+    // list, as ECUC-MODULE-CONFIGURATION-VALUES, and neither are properties.
+    let named = a.iter().any(|item| kind(item) == Some("SHORT-NAME"));
+    let list = tag.ends_with('S') && !tag.ends_with("-PROPS") && !named;
     for item in b.iter().filter(|i| !known.contains(&i.to_string())) {
         let Some(tag) = kind(item).filter(|_| !list) else {
             out.push(item.clone());
@@ -992,6 +995,50 @@ mod tests {
             &[("a.arxml", file(&list(&["/a"]))), ("b.arxml", file(&list(&["/b"])))],
         );
         assert_eq!(shown(&p), [(Status::Moved, "/P/L")]);
+    }
+    #[test]
+    fn a_split_configuration_module_is_one_despite_its_plural_name() {
+        let module = |containers: &str| {
+            let tag = "ECUC-MODULE-CONFIGURATION-VALUES";
+            let definition = "<DEFINITION-REF DEST=\"ECUC-MODULE-DEF\">/AUTOSAR/EcucDefs/Com</DEFINITION-REF>";
+            let com = format!("<SHORT-NAME>Com</SHORT-NAME>{definition}<CONTAINERS>{containers}</CONTAINERS>");
+            file(&package("P", &format!("<{tag}>{com}</{tag}>")))
+        };
+        let container = |n: u32| {
+            let id = format!("<ECUC-NUMERICAL-PARAM-VALUE><VALUE>{n}</VALUE></ECUC-NUMERICAL-PARAM-VALUE>");
+            let values = format!("<PARAMETER-VALUES>{id}</PARAMETER-VALUES>");
+            format!("<ECUC-CONTAINER-VALUE><SHORT-NAME>C{n}</SHORT-NAME>{values}</ECUC-CONTAINER-VALUE>")
+        };
+        let whole = [("com.arxml", module(&(container(1) + &container(2))))];
+        let split = [("a.arxml", module(&container(1))), ("b.arxml", module(&container(2)))];
+        let p = project(&whole, &split);
+        assert_eq!((shown(&p), p.conflicts.len()), (vec![(Status::Moved, "/P/Com")], 0));
+        // The same for properties, which have no name.
+        let props = |parts: &str| file(&package("P", &signal("A", 1, &format!("<X-PROPS>{parts}</X-PROPS>"))));
+        let (one, other) = ("<INIT><V1>1</V1></INIT>", "<INIT><V2>2</V2></INIT>");
+        let whole = [("a.arxml", props("<INIT><V1>1</V1><V2>2</V2></INIT>"))];
+        let p = project(&whole, &[("a.arxml", props(one)), ("b.arxml", props(other))]);
+        assert!(p.same_model() && p.conflicts.is_empty(), "{:?}", shown(&p));
+    }
+    #[test]
+    fn a_part_without_the_content_of_a_container_contradicts_nothing() {
+        // Tools write a container whose content is in another file with a line break in it.
+        let desc = "<DESC><L-2 L=\"EN\">Speed</L-2></DESC>";
+        let whole = [("a.arxml", file(&package("P", &signal("A", 1, desc))))];
+        let split = |empty: &str| {
+            [
+                ("a.arxml", file(&package("P", &signal("A", 1, empty)))),
+                ("b.arxml", file(&package("P", &signal("A", 1, desc)))),
+            ]
+        };
+        for empty in ["<DESC/>", "<DESC></DESC>", "<DESC>\n          </DESC>", "<DESC>\r\n\t</DESC>"] {
+            let p = project(&whole, &split(empty));
+            assert!(p.conflicts.is_empty() && p.same_model(), "{empty:?}: {:?}", shown(&p));
+        }
+        // Blanks alone are a value, and so is any other text.
+        for text in ["<DESC>  </DESC>", "<DESC>x</DESC>"] {
+            assert_eq!(project(&whole, &split(text)).conflicts.len(), 1, "{text:?}");
+        }
     }
     #[test]
     fn contradicting_definitions_are_kept_apart_and_reported() {
