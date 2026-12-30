@@ -24,7 +24,7 @@
   const large = () => folder("", [
     folder("big", Array.from({ length: 60000 }, (_, i) => (i % 2 ? pair(`f${i}.txt`, "different") : orphan(`g${i}.txt`, true)))),
   ]);
-  const root = firmware ? folder("", [pair("ecu.hex", "different")]) : arxml ? folder("", [pair("metadata.arxml", "different")]) : scenario.has("large") ? large() : scenario.has("tree-order") ? folder("", [
+  const root = firmware ? folder("", [pair("ecu.hex", "different")]) : arxml ? folder("", [pair("metadata.arxml", "different"), ...(project ? names(9, "lib").map((n) => folder(n, [pair("a.txt")])) : [])]) : scenario.has("large") ? large() : scenario.has("tree-order") ? folder("", [
     folder("z-folder", [pair("inside.txt", "different")]),
     pair("a-same.txt"),
     pair("b-later.txt", "different"),

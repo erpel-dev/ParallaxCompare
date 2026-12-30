@@ -178,6 +178,28 @@ test('the ARXML files of a folder comparison are compared as one project', async
   assert.equal(await page.getByRole('tab').count(), 3);
 });
 
+test('the ARXML project comparison is offered as long as there are ARXML files, and only then', async () => {
+  const button = page.getByRole('button', { name: 'ARXML project' });
+  const command = page.getByText('Compare all ARXML files as one project');
+  const search = async () => {
+    await page.keyboard.press('F1');
+    await page.getByPlaceholder('Type a command…').fill('compare');
+    await page.getByText('Compare again').waitFor();
+  };
+  await search();
+  assert.deepEqual([await button.count(), await command.count()], [0, 0]);
+
+  // The flat list loads the whole tree anew; what it was is still true then.
+  await page.goto(origin + '/?arxml-project');
+  await button.waitFor();
+  await page.getByRole('button', { name: 'Flat' }).click();
+  await waitForCount('expand', 1);
+  await rows().filter({ hasText: 'a.txt' }).first().waitFor();
+  assert.equal(await button.count(), 1);
+  await search();
+  assert.equal(await command.count(), 1);
+});
+
 test('ARXML details ignored in a folder comparison are ignored in the files opened from it', async () => {
   await page.goto(origin + '/?arxml');
   await page.getByRole('button', { name: /^Options/ }).click();

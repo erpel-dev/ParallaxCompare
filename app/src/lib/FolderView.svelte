@@ -36,6 +36,7 @@
     isContainer,
     flatFiles,
     flatten,
+    holdsArxml,
     joinPath,
     mergePartial,
     movedPairs,
@@ -112,6 +113,8 @@
   let options = $state(initialOptions);
   let excludesText = $state(joinPatterns(initialOptions.excludes, true));
   let result = $state.raw<CompareResult | null>(null);
+  /** There are ARXML files, found by the compare or among the entries loaded since. */
+  let arxml = $state(false);
   // The result tree is large and mutated in place; this counter drives re-rendering.
   let version = $state(0);
   let expanded = new Set<string>();
@@ -302,13 +305,17 @@
         if (pending.length > 8) {
           // Many: the whole tree at once.
           const fresh = await api.expand(session.id, "", $state.snapshot(options), true);
-          if (result?.root === root) result = { root: fresh, summary: result.summary };
+          if (result?.root === root) {
+            result = { root: fresh, summary: result.summary };
+            arxml ||= holdsArxml(fresh);
+          }
         } else {
           for (const p of pending) {
             try {
               const fresh = await api.expand(session.id, p, $state.snapshot(options), true);
               if (result?.root !== root) break;
               replaceNode(root, p, fresh);
+              arxml ||= holdsArxml(fresh);
             } catch (e) {
               if (result?.root !== root) break;
               unloadable.add(p);
@@ -346,6 +353,7 @@
           const fresh = await api.expand(session.id, p, $state.snapshot(options));
           if (result?.root !== root) break;
           replaceNode(root, p, fresh);
+          arxml ||= holdsArxml(fresh);
         } catch (e) {
           if (result?.root !== root) break;
           unloadable.add(p);
@@ -757,6 +765,7 @@
       expanded = new Set(restoring?.expanded ?? []);
       provisionalIndex = new Map();
       provisional = true;
+      arxml = false;
       result = {
         root: { name: "", left: null, right: null, status: "pending", children: [] },
         summary: { files: 0, same: 0, similar: 0, different: 0, leftOnly: 0, rightOnly: 0, errors: 0, identicalSubtrees: 0, elapsedMs: 0 },
@@ -799,6 +808,7 @@
       pairStatus = new Map();
       provisional = false;
       result = r;
+      arxml = !!r.arxml;
       version++;
       // From the click until the rows are on screen, which for a large result is
       // longer than the compare itself: transferring and building the rows count too.
@@ -1270,6 +1280,7 @@
       const nodes = await api.refreshPaths(session.id, outer, $state.snapshot(options), changed);
       if (result?.root !== root) return;
       outer.forEach((p, i) => replaceNode(root, p, nodes[i]));
+      arxml ||= nodes.some((n) => !!n && holdsArxml(n));
       // A removed last match may leave empty ancestors. Ask the engine only for
       // those folders: patterns may explicitly include an empty folder by name.
       let removed = outer.filter((_, i) => nodes[i] === null);
@@ -1446,7 +1457,7 @@
       { group, title: "Expand all folders", run: () => setAll(true) },
       { group, title: "Collapse all folders", run: () => setAll(false) },
       { group, title: flat ? "Show folders" : "Flat list: all files without folders", run: () => setFlat(!flat) },
-      { group, title: "Compare all ARXML files as one project", run: () => onArxmlProject($state.snapshot(options)) },
+      ...(arxml ? [{ group, title: "Compare all ARXML files as one project", run: () => onArxmlProject($state.snapshot(options)) }] : []),
       { group, title: "Copy selection to the right", enabled: canCopy[1] && !op, run: () => copy(true) },
       { group, title: "Copy selection to the left", enabled: canCopy[0] && !op, run: () => copy(false) },
       { group, title: "Delete selection on the left", enabled: canDelete[0] && !op, run: () => remove(true) },
@@ -1575,7 +1586,7 @@
       {@render treeButtons()}
     {/if}
     <span class="grow"></span>
-    {#if result?.arxml}
+    {#if arxml}
       <button onclick={() => onArxmlProject($state.snapshot(options))} title="Compare the models that all ARXML files of each side describe together: elements are found again in other files and packages">ARXML{#if !compact}{" "}project{/if}</button>
     {/if}
     <Dropdown label={compact ? "⋯" : "Options"} title={compact ? "Expand, collapse, flat list and compare options" : "Compare rule, line endings, ARXML details, excluded files"} changed={optionsChanged}>

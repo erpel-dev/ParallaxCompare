@@ -76,6 +76,11 @@ export function matchingFolders(root: Node, filter: Filter): string[] {
   return out;
 }
 
+/** Whether there is an ARXML file among the loaded entries. */
+export function holdsArxml(node: Node): boolean {
+  return isContainer(node) ? (node.children ?? []).some(holdsArxml) : /.\.arxml$/i.test(node.name);
+}
+
 export function joinPath(dir: string, name: string): string {
   return dir ? `${dir}/${name}` : name;
 }
