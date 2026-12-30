@@ -302,6 +302,7 @@ export interface ArxmlElement {
 /** All ARXML files of each side, compared as the one model they describe. */
 export interface ArxmlProject {
   id: number;
+  /** Never when there are `problems`: what could not be read may differ. */
   sameModel: boolean;
   files: [string[], string[]];
   renamed: [number, number][];

@@ -491,6 +491,28 @@ fn arxml_details_can_be_ignored() {
     assert_eq!(changed.len(), 2, "{out}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_arxml_report_keeps_previous_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("model.arxml");
+    let report = dir.path().join("report.html");
+    fs::write(&input, "<AUTOSAR/>").unwrap();
+    fs::write(&report, "previous report").unwrap();
+    // The HTML page exceeds the file size limit even for an empty project.
+    let out = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_parallax"))
+        .args([&input, &input])
+        .args(["--arxml-project", "--report"])
+        .arg(&report)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(report).unwrap(), "previous report");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
 #[test]
 fn arxml_projects_are_compared_as_one_model() {
     let dir = tempfile::tempdir().unwrap();
@@ -569,7 +591,23 @@ fn arxml_projects_are_compared_as_one_model() {
     let (code, out) = compare("l", "split", &[]);
     assert_eq!(code, 2);
     assert!(out.contains("! broken.arxml (right): ARXML"), "{out}");
-    assert_eq!(json_of(&compare("l", "split", &["--json"]).1)["problems"][0]["path"], "broken.arxml");
+    let value = json_of(&compare("l", "split", &["--json"]).1);
+    assert_eq!((&value["problems"][0]["path"], &value["identical"]), (&"broken.arxml".into(), &false.into()));
+    for side in ["bad", "worse"] {
+        fs::create_dir(dir.path().join(side)).unwrap();
+        fs::write(dir.path().join(side).join("broken.arxml"), "<AUTOSAR>").unwrap();
+    }
+    let (code, out) = compare("bad", "worse", &["--json"]);
+    assert_eq!((code, json_of(&out)["identical"].as_bool()), (2, Some(false)));
+    // A single file has no relative path. The report still identifies its side.
+    write("conflict", "dup.arxml", "P", &[signal("A", 1), signal("A", 2)]);
+    let (code, out) =
+        compare("bad/broken.arxml", "conflict/dup.arxml", &["--json", "--report", report.to_str().unwrap()]);
+    assert_eq!(code, 2);
+    assert!(json_of(&out)["problems"][0]["path"].as_str().unwrap().ends_with("broken.arxml"));
+    let csv = fs::read_to_string(&report).unwrap();
+    assert!(csv.lines().any(|s| s.starts_with("Not read,") && s.contains("broken.arxml")));
+    assert!(csv.lines().any(|s| s.starts_with("Defined differently,") && s.contains("dup.arxml")));
     // Nor is a comparison of nothing, or one with options it would not follow.
     fs::create_dir(dir.path().join("none")).unwrap();
     assert_eq!(compare("none", "none", &[]).0, 2);

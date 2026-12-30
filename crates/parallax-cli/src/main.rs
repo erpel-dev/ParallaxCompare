@@ -377,14 +377,14 @@ fn compare_arxml_projects(cli: &Cli, left: &Source, right: &Source, paint: &Pain
     if p.files.iter().all(Vec::is_empty) && p.problems.is_empty() {
         anyhow::bail!("there are no .arxml files to compare");
     }
+    let sides = [left.info.label(), right.info.label()];
     if let Some((path, format)) = report {
-        let sides = [left.info.display.as_str(), right.info.display.as_str()];
-        let text = arxml_project::report::write(&p, sides, &opts.arxml.describe(), format);
-        std::fs::write(path, text).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+        let text = arxml_project::report::write(&p, [&sides[0], &sides[1]], &opts.arxml.describe(), format);
+        arxml_project::report::save(path.as_ref(), &text, false).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
     }
     // A single file given as a side has no name below it.
     let name = |side: usize, file: u32| match p.files[side][file as usize].as_str() {
-        "" => [left, right][side].info.display.clone(),
+        "" => sides[side].clone(),
         name => name.to_owned(),
     };
     let names = |side: usize, files: &[u32]| files.iter().map(|&f| name(side, f)).collect::<Vec<_>>();
@@ -413,7 +413,7 @@ fn compare_arxml_projects(cli: &Cli, left: &Source, right: &Source, paint: &Pain
                 "side": side_name(c.side), "path": c.path, "type": c.tag, "files": names(c.side, &c.files),
             })).collect::<Vec<_>>(),
             "problems": p.problems.iter().map(|e| serde_json::json!({
-                "side": side_name(e.side), "path": e.path, "message": e.message,
+                "side": side_name(e.side), "path": if e.path.is_empty() { &sides[e.side] } else { &e.path }, "message": e.message,
             })).collect::<Vec<_>>(),
         });
         writeln!(out, "{value}")?;
@@ -453,7 +453,8 @@ fn compare_arxml_projects(cli: &Cli, left: &Source, right: &Source, paint: &Pain
             writeln!(out, "{}", paint.wrap("33", &visible(&line)))?;
         }
         for e in &p.problems {
-            let line = format!("  ! {} ({}): {}", e.path, side_name(e.side), e.message);
+            let path = if e.path.is_empty() { &sides[e.side] } else { &e.path };
+            let line = format!("  ! {path} ({}): {}", side_name(e.side), e.message);
             writeln!(out, "{}", paint.wrap("1;31", &visible(&line)))?;
         }
         let s = &p.summary;
@@ -771,13 +772,8 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
         }
         return Ok(same);
     }
-    // A Git revision is named with the file, so two revisions of one repository differ.
-    let label = |info: &parallax_core::source::SourceInfo| match &info.rev {
-        Some(rev) => format!("{} @ {rev}", info.display),
-        None => info.display.clone(),
-    };
-    writeln!(out, "{}", paint.wrap("1", &format!("--- {}", label(&left.info))))?;
-    writeln!(out, "{}", paint.wrap("1", &format!("+++ {}", label(&right.info))))?;
+    writeln!(out, "{}", paint.wrap("1", &format!("--- {}", left.info.label())))?;
+    writeln!(out, "{}", paint.wrap("1", &format!("+++ {}", right.info.label())))?;
     print_hunks(&mut out, &a, &b, &diff, cli.context, paint)?;
     Ok(false)
 }

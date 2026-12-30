@@ -202,6 +202,37 @@ test('the ARXML files of a folder comparison are compared as one project', async
   assert.equal(await page.getByRole('tab').count(), 3);
 });
 
+test('all changes separated by large folds load in the ARXML element pane', async () => {
+  await page.goto(origin + '/?arxml-project&sparse');
+  await page.getByRole('button', { name: 'ARXML project' }).click();
+  const pane = page.getByLabel('The element on both sides');
+  await pane.getByText('new 999', { exact: true }).waitFor({ timeout: 5000 });
+  await page.waitForFunction(() => document.querySelectorAll('.viewport .row.changed .text').length === 8, undefined, { timeout: 5000 });
+  assert.deepEqual(await pane.locator('.row.changed .text').allTextContents(), ['value', 'new 999', 'value', 'new 1999', 'value', 'new 2999', 'value', 'new 3999']);
+});
+
+test('the ARXML element shown is always one of the list, also after comparing again', async () => {
+  await page.goto(origin + '/?arxml-project');
+  await page.getByRole('button', { name: 'ARXML project' }).click();
+  const view = page.locator('.page:not([hidden])');
+  const shown = () => view.locator('[aria-selected=true] .name').allInnerTexts();
+  const pane = view.getByLabel('The element on both sides');
+  await view.getByRole('option').first().waitFor();
+  const find = view.getByLabel('Find elements');
+  await find.fill('wiper');
+  assert.deepEqual(await shown(), ['Wiper']);
+  await find.fill('nothing');
+  assert.deepEqual([await shown(), await pane.count()], [[], 0]);
+  await find.fill('wiper');
+  assert.deepEqual([await shown(), await pane.count()], [['Wiper'], 1]);
+  // It is gone from the next result, where the search finds nothing.
+  await view.getByRole('button', { name: 'Ignore them' }).click();
+  await view.getByText('0 of 5').waitFor();
+  assert.deepEqual([await shown(), await pane.count()], [[], 0]);
+  await find.fill('');
+  assert.deepEqual(await shown(), ['Speed']);
+});
+
 test('a file of an ARXML project opens next to the one its element is in now', async () => {
   await page.goto(origin + '/?arxml-project');
   await page.getByRole('button', { name: 'ARXML project' }).click();

@@ -7,7 +7,7 @@
   import { api, noArxmlIgnore, type ArxmlElement, type ArxmlIgnore, type ArxmlProject, type ArxmlStatus, type CompareOptions, type PathsChanged, type SessionInfo } from "./api";
   import ArxmlElementPane from "./ArxmlElementPane.svelte";
   import ArxmlOptions from "./ArxmlOptions.svelte";
-  import { countByStatus, elementPath, filesToCompare, find, listRows, nameOf, place, says, OUTSIDE, type ArxmlFilter, type ArxmlPlace, type ArxmlRow } from "./arxmlProject";
+  import { countByStatus, elementPath, filesToCompare, find, findAgain, listRows, nameOf, place, says, selectionAfter, OUTSIDE, type ArxmlFilter, type ArxmlPlace, type ArxmlRow } from "./arxmlProject";
   import type { Command } from "./commands";
   import Dropdown from "./Dropdown.svelte";
   import FilterBar, { type CountFilter } from "./FilterBar.svelte";
@@ -64,20 +64,20 @@
     progress = null;
     error = "";
     changedOnDisk = false;
-    const before = selected !== null ? project?.elements[selected] : undefined;
     try {
       const next = await api.compareArxmlProject(session.id, options(), invalidate);
       if (mine !== runs) return;
+      const before = selected !== null ? project?.elements[selected] : undefined;
       project = next;
       showProblems = next.problems.length > 0;
       // The element shown stays, if it still differs.
-      const same = (e: ArxmlElement) => !!before && elementPath(e) === elementPath(before) && e.tag === before.tag;
-      const found = next.elements.findIndex(same);
-      // An element says more than what the files hold around the packages.
-      const start = next.elements.findIndex((e) => e.status === "changed" && elementPath(e));
-      const move = next.elements[found]?.packageMove ?? null;
+      const again = before ? findAgain(next, before) : null;
+      const move = again === null ? null : next.elements[again].packageMove;
       openMoves = new Set(move === null ? [] : [move]);
-      selected = found >= 0 ? found : start >= 0 ? start : (order[0] ?? null);
+      // It has to be in the list as it is filtered and searched now.
+      if (again !== null && order.includes(again)) selected = again;
+      // An element says more than what the files hold around the packages.
+      else selected = order.find((i) => next.elements[i].status === "changed" && elementPath(next.elements[i])) ?? order[0] ?? null;
       if (selected !== null) reveal(selected);
     } catch (e) {
       if (mine === runs) error = String(e);
@@ -161,6 +161,7 @@
   }
 
   function toggleMove(move: number) {
+    const before = order;
     const next = new Set(openMoves);
     if (!next.delete(move)) next.add(move);
     openMoves = next;
@@ -169,10 +170,8 @@
       const top = (rows.findIndex((r) => "move" in r && r.move === move) * ROW) / scale;
       if (list && next.has(move) && top > list.scrollTop + viewHeight / 2) list.scrollTop = top - viewHeight / 3;
     });
-    if (selected === null || order.includes(selected)) return;
     // Closed around the selected element: the next one in the list takes over.
-    const before = selected;
-    selected = order.find((i) => i > before) ?? order[order.length - 1] ?? null;
+    if (selected !== null) selected = selectionAfter(before, order, selected);
   }
 
   const fileName = (side: 0 | 1, file: number) => project?.files[side][file] ?? "";

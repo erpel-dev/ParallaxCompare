@@ -817,10 +817,16 @@ pub async fn compare_arxml_project(
         let project = arxml_project::compare(&session.left, &session.right, &options, false, &control);
         drop(stop);
         let project = Arc::new(project.map_err(err)?);
-        // A newer compare may have started meanwhile; its result is the one to keep.
-        if !control.cancel.load(Ordering::Relaxed) {
-            *session.arxml.lock() = Some((project_id, project.clone()));
-        }
+        // Check for cancellation under the result lock so an old worker cannot
+        // publish after close or overwrite a newer result.
+        let previous = {
+            let mut slot = session.arxml.lock();
+            if control.cancel.load(Ordering::Relaxed) {
+                return Err(err(parallax_core::Error::Cancelled));
+            }
+            slot.replace((project_id, project.clone()))
+        };
+        drop(previous);
         Ok(ArxmlProjectView { id: project_id, same_model: project.same_model(), project })
     })
     .await
@@ -830,9 +836,15 @@ pub async fn compare_arxml_project(
 #[tauri::command]
 pub async fn close_arxml_project(state: State<'_, AppState>, id: u64) -> CmdResult<()> {
     let Ok(session) = state.session(id) else { return Ok(()) };
-    session.arxml_control.lock().cancel.store(true, Ordering::Relaxed);
+    // Detach the result before yielding. The tab may be reopened while the
+    // blocking pool is busy, in which case its new result must stay available.
+    let previous = {
+        let control = session.arxml_control.lock();
+        control.cancel.store(true, Ordering::Relaxed);
+        session.arxml.lock().take()
+    };
     blocking(move || {
-        session.arxml.lock().take();
+        drop(previous);
         Ok(())
     })
     .await
@@ -934,17 +946,9 @@ pub async fn save_arxml_report(
     let result = result.ok_or("The ARXML project was compared again.")?;
     blocking(move || {
         let format = report::Format::of(&path).ok_or("A report is a .html or a .csv file.")?;
-        let name = |s: &Source| match &s.info.rev {
-            Some(rev) => format!("{} @ {rev}", s.info.display),
-            None => s.info.display.clone(),
-        };
-        let names = [name(&session.left), name(&session.right)];
+        let names = [session.left.info.label(), session.right.info.label()];
         let text = report::write(&result, [&names[0], &names[1]], &options.arxml.describe(), format);
-        let mut file = std::fs::OpenOptions::new();
-        let file = if fresh { file.write(true).create_new(true) } else { file.write(true).create(true).truncate(true) };
-        file.open(&path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
-            .map_err(|e| format!("{path}: {e}"))
+        report::save(path.as_ref(), &text, fresh).map_err(|e| format!("{path}: {e}"))
     })
     .await
 }

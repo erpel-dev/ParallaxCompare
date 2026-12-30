@@ -56,12 +56,19 @@ export function countByStatus(project: ArxmlProject, found: number[]): Record<Ar
  */
 export function listRows(project: ArxmlProject, filter: ArxmlFilter, found: number[], open: ReadonlySet<number> | null = null): ArxmlRow[] {
   type Listed = { index: number; element: ArxmlElement };
+  const listed = found.filter((i) => filter === "all" || project.elements[i].status === filter);
+  const together = new Map<number, number>();
+  for (const i of open ? listed : []) {
+    const move = project.elements[i].packageMove;
+    if (move !== null) together.set(move, (together.get(move) ?? 0) + 1);
+  }
   const groups = new Map<string | number, Listed[]>();
-  for (const index of found) {
+  for (const index of listed) {
     const element = project.elements[index];
-    if (filter !== "all" && element.status !== filter) continue;
     const path = elementPath(element);
-    const key = (open && element.packageMove) ?? (path ? packageOf(path) || "/" : OUTSIDE);
+    const move = element.packageMove;
+    // One alone is as well shown itself, among the others of its package.
+    const key = move !== null && (together.get(move) ?? 0) > 1 ? move : path ? packageOf(path) || "/" : OUTSIDE;
     const group = groups.get(key);
     if (group) group.push({ index, element });
     else groups.set(key, [{ index, element }]);
@@ -69,11 +76,28 @@ export function listRows(project: ArxmlProject, filter: ArxmlFilter, found: numb
   return [...groups].flatMap(([key, elements]): ArxmlRow[] => {
     if (typeof key === "string") return [{ package: key, count: elements.length }, ...elements];
     const { from, to } = project.packageMoves[key];
-    // One alone is as well shown itself.
-    if (elements.length === 1) return [{ package: packageOf(elementPath(elements[0].element)) || "/", count: 1 }, ...elements];
     const shown = !!open?.has(key);
     return [{ move: key, from: from || "/", to: to || "/", count: elements.length, open: shown }, ...(shown ? elements : [])];
   });
+}
+
+/** The place of an element in the result of another run: the same variant, if there still are several. */
+export function findAgain(project: ArxmlProject, before: ArxmlElement): number | null {
+  const at = (variant: (v: string | null) => boolean) =>
+    project.elements.findIndex((e) => elementPath(e) === elementPath(before) && e.tag === before.tag && variant(e.variant));
+  const same = at((v) => v === before.variant);
+  const found = same >= 0 ? same : at((v) => v === null || before.variant === null);
+  return found >= 0 ? found : null;
+}
+
+/**
+ * The element to show for `selected` in the list `now`, both in the order of the list:
+ * the same, or the next one of `before` that is still listed, or the last.
+ */
+export function selectionAfter(before: number[], now: number[], selected: number): number | null {
+  const listed = new Set(now);
+  if (listed.has(selected)) return selected;
+  return before.slice(before.indexOf(selected) + 1).find((i) => listed.has(i)) ?? now[now.length - 1] ?? null;
 }
 
 /** What the list says about an element besides its status: what changed, or where it was. */
@@ -104,11 +128,21 @@ export function place(project: ArxmlProject, e: ArxmlElement): string {
  */
 export function filesToCompare(project: ArxmlProject, e: ArxmlElement, side?: 0 | 1, file?: number): [string, string] | null {
   const pair = (l: number, r: number): [string, string] => [project.files[0][l], project.files[1][r]];
-  const renamed = (l: number, r: number) => project.renamed.some(([a, b]) => a === l && b === r);
   const [left, right] = e.files.map((files, s) => (s === side && file !== undefined ? [file] : files));
-  const pairs = left.flatMap((l) => right.map((r): [number, number] => [l, r]));
-  const best = pairs.find(([l, r]) => project.files[0][l] === project.files[1][r]) ?? pairs.find(([l, r]) => renamed(l, r)) ?? pairs[0];
-  if (best) return pair(...best);
+  if (left.length && right.length) {
+    // The project header can span every file. Avoid enumerating every possible pair.
+    const byName = new Map(right.map((r) => [project.files[1][r], r]));
+    for (const l of left) {
+      const r = byName.get(project.files[0][l]);
+      if (r !== undefined) return pair(l, r);
+    }
+    const renamed = new Map(project.renamed);
+    for (const l of left) {
+      const r = renamed.get(l);
+      if (r !== undefined && byName.has(project.files[1][r])) return pair(l, r);
+    }
+    return pair(left[0], right[0]);
+  }
   // On one side only: the file may still be on both.
   const alone = left[0] ?? right[0];
   if (alone === undefined) return null;

@@ -60,18 +60,14 @@
     }
     return out;
   });
-  // The rows on screen are loaded wherever they are in the element.
+  // Load every visible stretch, even if a fold hides thousands of rows between changes.
   $effect(() => {
-    void pane.version;
-    const wanted = [first, Math.max(first, last - 1), Math.floor((first + last) / 2)].map((pos) => projection.source(pos)).filter((r) => r !== null);
-    untrack(() => {
-      for (const row of wanted) {
-        if (pane.row(row) || !info) continue;
-        pane.viewHeight = viewHeight;
-        pane.scrollTop = (row * ROW) / scrollScale(pane.total * ROW, viewHeight);
-        pane.ensure();
-      }
-    });
+    const wanted: number[] = [];
+    for (let pos = first; pos < last; pos++) {
+      const row = projection.source(pos);
+      if (row !== null) wanted.push(row);
+    }
+    untrack(() => pane.ensureRows(wanted));
   });
 
   function draw(el: HTMLElement, line: LineView) {

@@ -1,6 +1,8 @@
 //! The result of an ARXML project comparison as a file to pass on.
 
 use std::fmt::Write as _;
+use std::io::{self, Write as _};
+use std::path::Path;
 
 use super::{Element, Project, Status};
 use crate::convert::arxml::PACKAGE;
@@ -32,6 +34,27 @@ pub fn write(project: &Project, sides: [&str; 2], ignored: &str, format: Format)
     }
 }
 
+/// Publish a complete report in the chosen directory. When the dialog appended
+/// an extension, the user did not confirm replacement of the resulting path.
+pub fn save(path: &Path, text: &str, fresh: bool) -> io::Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if !fresh {
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_file() || meta.permissions().readonly() => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "expected a writable regular file"));
+            }
+            Ok(_) => return crate::vfs::local::replace_file(path, text.as_bytes(), None, None),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn status(e: &Element) -> &'static str {
     match e.status {
         Status::Same => "Same",
@@ -51,16 +74,20 @@ struct Line {
     files: [String; 2],
 }
 
+/// A single-file source has an empty relative path.
+fn file_name<'a>(sides: [&'a str; 2], side: usize, path: &'a str) -> &'a str {
+    if path.is_empty() { sides[side] } else { path }
+}
+
 fn describe(p: &Project, sides: [&str; 2], e: &Element) -> Line {
-    let named = |side: usize, f: u32| match p.files[side][f as usize].as_str() {
-        // A file given as a side has no name below it.
-        "" => sides[side].to_owned(),
-        name => name.to_owned(),
-    };
     let files = |side: usize| match e.paths[side].as_deref() {
         // Everything outside the packages is of all files.
         Some("") => String::new(),
-        _ => e.files[side].iter().map(|&f| named(side, f)).collect::<Vec<_>>().join("; "),
+        _ => e.files[side]
+            .iter()
+            .map(|&f| file_name(sides, side, &p.files[side][f as usize]))
+            .collect::<Vec<_>>()
+            .join("; "),
     };
     let path = if e.path().is_empty() { "(outside the packages)" } else { e.path() };
     let was = match &e.paths {
@@ -90,12 +117,17 @@ fn csv(p: &Project, sides: [&str; 2]) -> String {
     }
     for c in &p.conflicts {
         let mut files = [String::new(), String::new()];
-        files[c.side] = c.files.iter().map(|&f| p.files[c.side][f as usize].as_str()).collect::<Vec<_>>().join("; ");
+        files[c.side] = c
+            .files
+            .iter()
+            .map(|&f| file_name(sides, c.side, &p.files[c.side][f as usize]))
+            .collect::<Vec<_>>()
+            .join("; ");
         row(["Defined differently", &c.path, &c.tag, "", "", "", &files[0], &files[1]]);
     }
     for e in &p.problems {
         let mut files = ["", ""];
-        files[e.side] = &e.path;
+        files[e.side] = file_name(sides, e.side, &e.path);
         row(["Not read", "", "", "", &e.message, "", files[0], files[1]]);
     }
     out
@@ -188,13 +220,18 @@ fn html(p: &Project, sides: [&str; 2], ignored: &str) -> String {
             let _ = writeln!(
                 out,
                 "<li>{side}: <code>{}</code> could not be read: {}</li>",
-                escape(&e.path),
+                escape(file_name(sides, e.side, &e.path)),
                 escape(&e.message)
             );
         }
         for c in &p.conflicts {
             let side = ["Left", "Right"][c.side];
-            let files = c.files.iter().map(|&f| escape(&p.files[c.side][f as usize])).collect::<Vec<_>>().join(", ");
+            let files = c
+                .files
+                .iter()
+                .map(|&f| escape(file_name(sides, c.side, &p.files[c.side][f as usize])))
+                .collect::<Vec<_>>()
+                .join(", ");
             let _ = writeln!(
                 out,
                 "<li>{side}: <code>{}</code> ({}) is defined differently in {files}</li>",
@@ -231,4 +268,22 @@ fn html(p: &Project, sides: [&str; 2], ignored: &str) -> String {
     }
     out.push_str("</tbody>\n</table>\n</body></html>\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_reports_never_overwrite_an_unconfirmed_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.html");
+        save(&path, "first", true).unwrap();
+        assert_eq!(save(&path, "second", true).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        save(&path, "third", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third");
+        assert!(save(&dir.path().join("missing/model.csv"), "x", false).is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
 }

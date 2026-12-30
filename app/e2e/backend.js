@@ -215,6 +215,13 @@
     }),
     // Moved elements are equal, the others differ in the second line.
     open_arxml_element: ({ index }) => {
+      if (scenario.has("sparse")) {
+        const rowRuns = [0, 1000, 2000, 3000].flatMap((start) => [
+          { start, end: start + 999, kind: "equal" },
+          { start: start + 999, end: start + 1000, kind: "changed" },
+        ]);
+        return { id: 5, rows: 4000, rowRuns, stats: { changed: 4, added: 0, removed: 0, minor: 0 } };
+      }
       const equal = index % 2 === 1;
       return {
         id: equal ? 4 : 2,
@@ -287,7 +294,14 @@
     },
     "plugin:dialog|open": () => "/build/ecu.map",
     "plugin:dialog|save": () => "/work/result",
-    file_rows: ({ id, start, count }) => (id === 4 ? ecucRows : fileRows).slice(start, start + count),
+    file_rows: ({ id, start, count }) => {
+      if (id !== 5) return (id === 4 ? ecucRows : fileRows).slice(start, start + count);
+      return Array.from({ length: Math.min(count, 4000 - start) }, (_, i) => {
+        const n = start + i;
+        const changed = n % 1000 === 999;
+        return { k: changed ? "changed" : "equal", l: line(n, "value"), r: line(n, changed ? "new " + n : "value") };
+      });
+    },
     search_diff: ({ query, options: { side } }) => {
       const hits = query === "needle" && side !== "left" ? [{ row: 1, side: 1, start: 0, end: 6 }] : [];
       const result = { hits, truncated: false };

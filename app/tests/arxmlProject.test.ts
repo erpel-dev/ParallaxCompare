@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { countByStatus, filesToCompare, find, listRows as list, nameOf, packageOf, place, says, OUTSIDE, type ArxmlFilter } from "../src/lib/arxmlProject.ts";
+import { countByStatus, filesToCompare, find, findAgain, listRows as list, nameOf, packageOf, place, says, selectionAfter, OUTSIDE, type ArxmlFilter } from "../src/lib/arxmlProject.ts";
 import type { ArxmlElement, ArxmlProject } from "../src/lib/api.ts";
 
 const element = (status: ArxmlElement["status"], left: string | null, right: string | null, more: Partial<ArxmlElement> = {}): ArxmlElement => ({
@@ -57,6 +57,33 @@ test("elements that only went with their package are one row until it is opened"
   assert.deepEqual(find(p, "length 7"), [2]);
   const { all, moved, changed, renamed } = countByStatus(p, find(p, "/old/"));
   assert.deepEqual([all, moved, changed, renamed], [3, 2, 1, 0]);
+});
+
+test("elements that moved alone are listed among the others of their package", () => {
+  const moved = (name: string, packageMove: number) => element("moved", `/Old${packageMove}/${name}`, `/New/${name}`, { movedPackage: true, packageMove });
+  const p = project(moved("A", 0), element("changed", "/New/B", "/New/B"), moved("C", 1), moved("D", 2), moved("E", 2));
+  p.packageMoves = [0, 1, 2].map((i) => ({ from: `/Old${i}`, to: "/New", elements: i === 2 ? 2 : 1, whole: true }));
+  const shown = (open: ReadonlySet<number>, filter: ArxmlFilter = "all") => listRows(p, filter, "", open).map(label);
+  assert.deepEqual(shown(new Set()), ["/New 3", 0, 1, 2, "/Old2 → /New 2"]);
+  assert.deepEqual(shown(new Set([0, 1, 2])), ["/New 3", 0, 1, 2, "/Old2 → /New 2", 3, 4]);
+  assert.deepEqual(shown(new Set(), "moved"), ["/New 2", 0, 2, "/Old2 → /New 2"]);
+});
+
+test("the element shown is found again by its variant, and the next in the list takes over", () => {
+  const variant = (v: string | null, path = "/P/A") => element("changed", path, path, { variant: v });
+  const p = project(variant("Left"), variant("Right"), variant(null, "/P/B"));
+  assert.equal(findAgain(p, variant("Right")), 1);
+  // Another variant is another element, but a single one may have had others.
+  assert.equal(findAgain(p, variant("Rear")), null);
+  assert.equal(findAgain(p, variant("Left", "/P/B")), 2);
+  assert.equal(findAgain(p, variant(null)), 0);
+  assert.equal(findAgain(p, element("changed", "/P/A", "/P/A", { tag: "PDU" })), null);
+
+  // In the order of the list, which is not that of the elements.
+  assert.equal(selectionAfter([4, 0, 1, 3, 2], [4, 3, 2], 0), 3);
+  assert.equal(selectionAfter([4, 0, 1], [4], 1), 4);
+  assert.equal(selectionAfter([4, 0], [4, 0], 0), 0);
+  assert.equal(selectionAfter([0], [], 0), null);
 });
 
 test("a file is compared with the one its element is in on the other side", () => {

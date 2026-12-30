@@ -95,6 +95,16 @@ pub struct SourceInfo {
     pub writable: bool,
 }
 
+impl SourceInfo {
+    /// Includes the Git revision so both sides of one repository can be told apart.
+    pub fn label(&self) -> String {
+        match &self.rev {
+            Some(rev) => format!("{} @ {rev}", self.display),
+            None => self.display.clone(),
+        }
+    }
+}
+
 pub struct Source {
     pub spec: SourceSpec,
     pub vfs: Arc<dyn Vfs>,
