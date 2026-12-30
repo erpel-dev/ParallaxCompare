@@ -8,13 +8,14 @@
   import Preferences from "./lib/Preferences.svelte";
   import { prConversations } from "./lib/prConversation.svelte";
   import { prefs } from "./lib/prefs.svelte";
+  import ArxmlProjectView from "./lib/ArxmlProjectView.svelte";
   import ConflictsView from "./lib/ConflictsView.svelte";
   import FolderView from "./lib/FolderView.svelte";
   import MergeView from "./lib/MergeView.svelte";
   import NewCompare from "./lib/NewCompare.svelte";
   import type { SideEdit } from "./lib/PathBar.svelte";
   import TextView from "./lib/TextView.svelte";
-  import { api, isPullRequestUrl, sourceName, sourceText, type ArxmlIgnore, type MergeRequest, type PullRequestInfo, type SessionInfo, type SourceOptions, type SourceSpec } from "./lib/api";
+  import { api, isPullRequestUrl, sourceName, sourceText, type ArxmlIgnore, type CompareOptions, type MergeRequest, type PullRequestInfo, type SessionInfo, type SourceOptions, type SourceSpec } from "./lib/api";
   import type { NavActions } from "./lib/Nav.svelte";
   import type { Command } from "./lib/commands";
   import Palette from "./lib/Palette.svelte";
@@ -24,6 +25,7 @@
   import type { RowSide } from "./lib/tree";
   import type { ViewState } from "./lib/viewState";
   import { baseName } from "./lib/format";
+  import { sameOptions } from "./lib/arxmlProject";
 
   interface Request {
     left: SourceSpec;
@@ -61,10 +63,12 @@
   } & Shared;
   type MergeTab = { key: number; kind: "merge"; title: string; request: MergeRequest; dirty?: boolean };
   type ConflictsTab = { key: number; kind: "conflicts"; title: string; dir: string };
-  type Tab = { key: number; kind: "new"; title: string } | FolderTab | TextTab | MergeTab | ConflictsTab;
+  /** The ARXML files of a folder comparison as one model; it shares that session. */
+  type ArxmlTab = { key: number; kind: "arxml"; title: string; session: SessionInfo; options: CompareOptions };
+  type Tab = { key: number; kind: "new"; title: string } | FolderTab | TextTab | MergeTab | ConflictsTab | ArxmlTab;
   type SessionTab = FolderTab | TextTab;
   const isSession = (t: Tab | undefined): t is SessionTab => t?.kind === "folder" || t?.kind === "text";
-  const icons: Record<Tab["kind"], string> = { new: "＋", folder: "📁", text: "📄", merge: "⑂", conflicts: "⚠" };
+  const icons: Record<Tab["kind"], string> = { new: "＋", folder: "📁", text: "📄", merge: "⑂", conflicts: "⚠", arxml: "🧬" };
   type SideName = "left" | "right";
 
   let tabs = $state<Tab[]>([]);
@@ -229,7 +233,7 @@
     if (tab.kind === "folder") {
       prConversations.release(tab.session.id);
       api.closeSession(tab.session.id);
-      tabs = tabs.filter((t) => !(t.kind === "text" && !t.request && t.session.id === tab.session.id));
+      tabs = tabs.filter((t) => !(((t.kind === "text" && !t.request) || t.kind === "arxml") && t.session.id === tab.session.id));
     } else if (tab.request) {
       prConversations.release(tab.session.id);
       api.closeSession(tab.session.id);
@@ -459,6 +463,17 @@
       return;
     }
     add({ key: nextKey++, kind: "text", title: baseName(path), session, path, arxml });
+  }
+
+  /** Compares the ARXML files of a folder comparison as one model; with other options, anew. */
+  function openArxmlProject(tab: FolderTab, options: CompareOptions) {
+    const existing = tabs.find((t): t is ArxmlTab => t.kind === "arxml" && t.session.id === tab.session.id);
+    if (existing) {
+      if (!sameOptions(existing.options, options)) existing.options = options;
+      active = existing.key;
+      return;
+    }
+    add({ key: nextKey++, kind: "arxml", title: `ARXML · ${tab.title}`, session: tab.session, options });
   }
 
   /** The mouse's back and forward buttons move through the active tab's history. */
@@ -728,11 +743,22 @@
             onOpenMerge={(workdir, path) => openMerge({ kind: "repo", workdir, path }, `Merge · ${baseName(path)}`)}
             onLoaded={(state) => (tab.title = `Conflicts · ${baseName(state.workdir)}${state.files.length ? ` (${state.files.length})` : ""}`)}
           />
+        {:else if tab.kind === "arxml"}
+          {@const parent = tabs.find((t): t is FolderTab => t.kind === "folder" && t.session.id === tab.session.id)}
+          <ArxmlProjectView
+            bind:this={views[tab.key]}
+            session={tab.session}
+            options={tab.options}
+            onFolder={() => parent && (active = parent.key)}
+            onOpenFile={(p, arxml) => openFile(tab.session, p, arxml)}
+            onCompareFiles={(left, right) => parent && compareRows(parent, { left: true, path: left }, { left: false, path: right })}
+          />
         {:else if tab.kind === "folder"}
           <FolderView
             bind:this={views[tab.key]}
             session={tab.session}
             onOpenFile={(p, arxml) => openFile(tab.session, p, arxml)}
+            onArxmlProject={(options) => openArxmlProject(tab, options)}
             onSwap={() => swap(tab)}
             onCompareRows={(a, b) => compareRows(tab, a, b)}
             edit={sideEdits(tab)}

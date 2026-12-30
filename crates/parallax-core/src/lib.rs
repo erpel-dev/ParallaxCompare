@@ -8,6 +8,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod activity;
+pub mod arxml_project;
 pub mod compare;
 pub mod conflicts;
 pub mod convert;

@@ -12,7 +12,10 @@
   // equal/: identical, with a folder inside. mixed/: one changed file, one only
   // on the left, an identical folder. odd/: names with a tab and a line break.
   const scenario = new URLSearchParams(location.search);
-  const arxml = scenario.has("arxml");
+  const project = scenario.has("arxml-project");
+  const arxml = scenario.has("arxml") || project;
+  const element = (status, tag, left, right, files, more = {}) => ({ status, tag, paths: [left, right], files, movedFile: false, movedPackage: false, ...more });
+  let projects = 40;
   const firmware = scenario.has("firmware");
   const manyPairs = scenario.has("many-pairs");
   const movedNames = manyPairs ? [...names(24, "a-same-"), ...names(24, "z-changed-")] : ["same\nname.txt", "changed-move.txt"];
@@ -190,7 +193,32 @@
         holdRefresh = false;
         return new Promise((_, reject) => (rejectRefresh = reject));
       }
-      return { root: view(root, false), summary: summary() };
+      return { root: view(root, false), summary: summary(), arxml };
+    },
+    compare_arxml_project: ({ options }) => ({
+      id: ++projects,
+      sameModel: false,
+      files: [["com.arxml", "types.arxml"], ["com.arxml", "diag.arxml", "types.arxml"]],
+      renamed: [],
+      summary: { elements: [9, 9], same: 5, changed: options.arxml.uuids ? 1 : 2, moved: 2, references: 0, leftOnly: 0, rightOnly: 0 },
+      elements: [
+        element("changed", "I-SIGNAL", "/Com/Signals/Speed", "/Com/Signals/Speed", [[0], [0]]),
+        element("moved", "I-SIGNAL", "/Com/Signals/Diag", "/Com/Signals/Diag", [[0], [1]], { movedFile: true }),
+        ...(options.arxml.uuids ? [] : [element("changed", "I-SIGNAL", "/Com/Signals/Wiper", "/Com/Signals/Wiper", [[0], [0]])]),
+        element("moved", "COMPU-METHOD", "/Types/Linear", "/Shared/Linear", [[1], [2]], { movedPackage: true }),
+      ],
+      problems: [{ side: 1, path: "broken.arxml", message: "ARXML: unclosed element" }],
+      conflicts: [],
+    }),
+    // Moved elements are equal, the others differ in the second line.
+    open_arxml_element: ({ index }) => {
+      const equal = index % 2 === 1;
+      return {
+        id: equal ? 4 : 2,
+        rows: equal ? ecucRows.length : fileRows.length,
+        rowRuns: [{ start: 0, end: 1, kind: "equal" }, ...(equal ? [] : [{ start: 1, end: 2, kind: "changed" }])],
+        stats: { changed: equal ? 0 : 1, added: 0, removed: 0, minor: 0 },
+      };
     },
     cancel_compare: () => rejectRefresh?.("cancelled"),
     compare_pairs: ({ pairs }) => {

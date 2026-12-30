@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use parallax_core::arxml_project;
 use parallax_core::compare::{self, CompareOptions, Control, Excludes, Node, Summary};
 use parallax_core::convert::{self, View, syntax};
 use parallax_core::edit::{CopyChange, EditSession, Edited, Pos, Side};
@@ -157,6 +158,10 @@ struct Session {
     /// The result of the last finished compare, kept up to date by refreshes.
     /// The web view holds only the part of it that is shown (see [`tree`]).
     tree: Mutex<Option<Node>>,
+    /// The running and the last finished compare of its ARXML files as one model, with
+    /// the id its elements are asked for by.
+    arxml_control: Mutex<Arc<Control>>,
+    arxml: Mutex<Option<(u64, Arc<arxml_project::Project>)>>,
 }
 
 impl Session {
@@ -559,6 +564,8 @@ pub async fn open_session(
         excludes: Arc::new(RwLock::new(excludes)),
         exclude_patterns: Mutex::new(CompareOptions::default().excludes),
         tree: Mutex::default(),
+        arxml_control: Mutex::default(),
+        arxml: Mutex::default(),
     });
     state.sessions.lock().insert(id, session.clone());
     start_watching(app, id, &session);
@@ -613,6 +620,7 @@ pub async fn close_session(state: State<'_, AppState>, id: u64) -> CmdResult<()>
     let session = state.sessions.lock().remove(&id);
     if let Some(session) = session {
         session.control.lock().cancel.store(true, Ordering::Relaxed);
+        session.arxml_control.lock().cancel.store(true, Ordering::Relaxed);
         blocking(move || {
             session.watcher.lock().take();
             drop(session);
@@ -733,7 +741,11 @@ pub async fn run_compare(
         }
         let result = result.map_err(err)?;
         let _preparing = parallax_core::activity::begin("Preparing the result");
-        let view = ViewResult { root: tree::view(&result.root, false), summary: result.summary };
+        let view = ViewResult {
+            root: tree::view(&result.root, false),
+            summary: result.summary,
+            arxml: arxml_project::any_in(&result.root),
+        };
         *session.tree.lock() = Some(result.root);
         Ok(view)
     })
@@ -746,6 +758,142 @@ pub async fn run_compare(
 pub struct ViewResult {
     root: ViewNode,
     summary: Summary,
+    /// There are ARXML files, which can be compared as one model.
+    arxml: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArxmlProgress {
+    session: u64,
+    files: u64,
+    listed: u64,
+}
+
+#[derive(Serialize)]
+pub struct ArxmlProjectView {
+    /// For [`open_arxml_element`]: elements are named by their place in this result.
+    id: u64,
+    #[serde(flatten, serialize_with = "shared")]
+    project: Arc<arxml_project::Project>,
+    #[serde(rename = "sameModel")]
+    same_model: bool,
+}
+
+fn shared<S: serde::Serializer>(value: &Arc<impl Serialize>, out: S) -> Result<S::Ok, S::Error> {
+    value.as_ref().serialize(out)
+}
+
+/// Compares the models that the ARXML files of both sides describe, element by element.
+#[tauri::command]
+pub async fn compare_arxml_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: u64,
+    options: CompareOptions,
+    invalidate: bool,
+) -> CmdResult<ArxmlProjectView> {
+    let session = state.session(id)?;
+    let project_id = state.id();
+    let control = Arc::new(Control::default());
+    std::mem::replace(&mut *session.arxml_control.lock(), control.clone()).cancel.store(true, Ordering::Relaxed);
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let counted = control.clone();
+    std::thread::spawn(move || {
+        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis(150)) {
+            let progress = ArxmlProgress {
+                session: id,
+                files: counted.files_done.load(Ordering::Relaxed),
+                listed: counted.files_listed.load(Ordering::Relaxed),
+            };
+            let _ = app.emit("arxml-progress", progress);
+        }
+    });
+    blocking(move || {
+        if invalidate {
+            session.left.vfs.changed(&session.left.path(""));
+            session.right.vfs.changed(&session.right.path(""));
+        }
+        let project = arxml_project::compare(&session.left, &session.right, &options, false, &control);
+        drop(stop);
+        let project = Arc::new(project.map_err(err)?);
+        // A newer compare may have started meanwhile; its result is the one to keep.
+        if !control.cancel.load(Ordering::Relaxed) {
+            *session.arxml.lock() = Some((project_id, project.clone()));
+        }
+        Ok(ArxmlProjectView { id: project_id, same_model: project.same_model(), project })
+    })
+    .await
+}
+
+/// Stops the compare of ARXML files and lets go of its result.
+#[tauri::command]
+pub async fn close_arxml_project(state: State<'_, AppState>, id: u64) -> CmdResult<()> {
+    let Ok(session) = state.session(id) else { return Ok(()) };
+    session.arxml_control.lock().cancel.store(true, Ordering::Relaxed);
+    blocking(move || {
+        session.arxml.lock().take();
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArxmlElementDiff {
+    /// A file comparison as [`file_rows`] and [`close_file_diff`] take it.
+    id: u64,
+    rows: u32,
+    row_runs: Vec<RowRun>,
+    stats: DiffStats,
+}
+
+/// Both sides of one element of an ARXML project, as read-only rows.
+#[tauri::command]
+pub async fn open_arxml_element(
+    state: State<'_, AppState>,
+    id: u64,
+    project: u64,
+    index: usize,
+) -> CmdResult<ArxmlElementDiff> {
+    let session = state.session(id)?;
+    let result = session.arxml.lock().as_ref().filter(|(p, _)| *p == project).map(|(_, p)| p.clone());
+    let result = result.ok_or("The ARXML project was compared again.")?;
+    let (info, diff) = blocking(move || {
+        let element = result.elements.get(index).ok_or("There is no such element.")?;
+        let texts = [element.text(0), element.text(1)];
+        let exists = [texts[0].is_some(), texts[1].is_some()];
+        let [left, right] = texts.map(|t| text::decode(t.unwrap_or_default().as_bytes()));
+        let edit = EditSession::new(left, right, DiffOptions { keyed: true, ..Default::default() });
+        let diff = edit.diff();
+        let info = ArxmlElementDiff {
+            id: 0,
+            rows: diff.rows.len() as u32,
+            row_runs: row_runs(&diff.rows),
+            stats: diff.stats.clone(),
+        };
+        let diff = FileDiff {
+            session_id: id,
+            session: session.clone(),
+            path: String::new(),
+            edit,
+            syntax: Some("JSON".into()),
+            highlighters: None,
+            editable: [false, false],
+            exists,
+            view: View::ArxmlStructure,
+            data: [None, None],
+            on_disk: [None, None],
+            sizes: [0, 0],
+            checks: [None, None],
+            well_formed: [false, false],
+        };
+        Ok((info, diff))
+    })
+    .await?;
+    let diff_id = state.id();
+    state.diffs.lock().insert(diff_id, Arc::new(Mutex::new(diff)));
+    Ok(ArxmlElementDiff { id: diff_id, ..info })
 }
 
 #[tauri::command]

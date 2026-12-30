@@ -123,6 +123,61 @@ test('switching from AUTOSAR structure to ECUC values drops the old row selectio
   assert.doesNotMatch(await status.innerText(), /Row 2 of 1/);
 });
 
+test('the ARXML files of a folder comparison are compared as one project', async () => {
+  await page.getByRole('button', { name: 'Options' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'ARXML project' }).count(), 0, 'without ARXML files there is nothing to offer');
+
+  await page.goto(origin + '/?arxml-project');
+  await page.getByRole('button', { name: 'ARXML project' }).click();
+  const view = page.locator('.page:not([hidden])');
+  const elements = view.getByRole('option');
+  const listed = () => elements.locator('.name').allInnerTexts();
+  await elements.first().waitFor();
+  assert.deepEqual(await listed(), ['Speed', 'Diag', 'Wiper', 'Linear']);
+  assert.equal((await calls('compare_arxml_project'))[0].options.openArchives, true);
+  assert.match(await view.getByRole('alert').innerText(), /broken\.arxml.*unclosed element/s);
+  // The first change is shown side by side; a move says where from and where to.
+  await waitForCount('open_arxml_element', 1);
+  assert.equal((await calls('open_arxml_element'))[0].index, 0);
+  assert.match(await elements.nth(1).innerText(), /com\.arxml → diag\.arxml/);
+  assert.match(await elements.nth(3).innerText(), /from \/Types/);
+
+  await page.keyboard.press('F8');
+  await waitForCount('open_arxml_element', 2);
+  assert.equal(await elements.nth(1).getAttribute('aria-selected'), 'true');
+  await view.getByText('another file now').waitFor();
+  await view.getByLabel('The element on both sides').locator('.row .code .text').first().waitFor();
+
+  // The filter and the search leave an element of the list selected.
+  await view.locator('[data-filter=changed]').click();
+  assert.deepEqual(await listed(), ['Speed', 'Wiper']);
+  await view.getByLabel('Find elements').fill('signal wiper');
+  assert.deepEqual(await listed(), ['Wiper']);
+  assert.equal(await elements.first().getAttribute('aria-selected'), 'true');
+  await view.getByLabel('Find elements').press('Escape');
+  await view.locator('[data-filter=all]').click();
+
+  // Ignoring a detail compares again and keeps the place.
+  await elements.nth(3).click();
+  await view.getByRole('button', { name: 'Options' }).click();
+  await view.getByLabel('UUIDs, timestamps').check();
+  await waitForCount('compare_arxml_project', 2);
+  assert.equal((await calls('compare_arxml_project'))[1].options.arxml.uuids, true);
+  await page.waitForFunction(() => document.querySelector('.page:not([hidden]) [aria-selected=true] .name')?.textContent === 'Linear');
+  await page.keyboard.press('Escape');
+
+  // The file of an element opens with the same details ignored; back in the folder
+  // comparison, the project is one click away and is not read again.
+  await view.getByTitle('Open types.arxml').last().click();
+  await waitForCount('open_file_diff', 1);
+  assert.deepEqual([(await calls('open_file_diff'))[0].path, (await calls('open_file_diff'))[0].arxml.uuids], ['types.arxml', true]);
+  await page.getByRole('tab').first().getByRole('button').first().click();
+  await page.getByRole('button', { name: 'ARXML project' }).click();
+  await elements.first().waitFor();
+  assert.equal(await count('compare_arxml_project'), 2);
+  assert.equal(await page.getByRole('tab').count(), 3);
+});
+
 test('ARXML details ignored in a folder comparison are ignored in the files opened from it', async () => {
   await page.goto(origin + '/?arxml');
   await page.getByRole('button', { name: /^Options/ }).click();

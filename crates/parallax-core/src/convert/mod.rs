@@ -7,7 +7,7 @@
 
 mod a2l;
 mod android;
-mod arxml;
+pub(crate) mod arxml;
 mod binary;
 mod cdfx;
 mod cert;

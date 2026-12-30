@@ -490,3 +490,76 @@ fn arxml_details_can_be_ignored() {
         out.lines().filter(|l| l.starts_with(['-', '+']) && !l.starts_with("---") && !l.starts_with("+++")).collect();
     assert_eq!(changed.len(), 2, "{out}");
 }
+
+#[test]
+fn arxml_projects_are_compared_as_one_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let signal = |name: &str, length: u32| {
+        format!("<I-SIGNAL><SHORT-NAME>{name}</SHORT-NAME><LENGTH>{length}</LENGTH></I-SIGNAL>")
+    };
+    let write = |side: &str, file: &str, package: &str, elements: &[String]| {
+        let path = dir.path().join(side).join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let elements = elements.concat();
+        fs::write(
+            path,
+            format!(
+                "<AUTOSAR><AR-PACKAGES><AR-PACKAGE><SHORT-NAME>{package}</SHORT-NAME><ELEMENTS>{elements}</ELEMENTS></AR-PACKAGE></AR-PACKAGES></AUTOSAR>"
+            ),
+        )
+        .unwrap();
+    };
+    let side = |s: &str| dir.path().join(s).to_str().unwrap().to_string();
+    let compare = |l: &str, r: &str, more: &[&str]| {
+        parallax(&[&[side(l).as_str(), side(r).as_str(), "--arxml-project"], more].concat())
+    };
+    write("l", "all.arxml", "P", &[signal("Speed", 8), signal("Diag", 64), signal("Door", 2)]);
+    // Spread over other files: another tree, the same model.
+    write("split", "all.arxml", "P", &[signal("Speed", 8), signal("Door", 2)]);
+    write("split", "sub/diag.arxml", "P", &[signal("Diag", 64)]);
+    assert_eq!(parallax(&[&side("l"), &side("split")]).0, 1);
+    let (code, out) = compare("l", "split", &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("⇄ /P/Diag  I-SIGNAL  [all.arxml → sub/diag.arxml]"), "{out}");
+    assert!(out.contains("same model") && !out.contains("/P/Speed"), "{out}");
+    assert!(compare("l", "split", &["--all"]).1.contains("= /P/Speed"));
+    // One file against the files it was split into.
+    let (code, out) = parallax(&[&side("l/all.arxml"), &side("split"), "--arxml-project"]);
+    assert_eq!(code, 0, "{out}");
+
+    // A changed, a moved and a new element.
+    write("r", "all.arxml", "P", &[signal("Speed", 16), signal("Door", 2), signal("Rain", 1)]);
+    write("r", "diag.arxml", "Q", &[signal("Diag", 64)]);
+    let (code, out) = compare("l", "r", &["-U0"]);
+    assert_eq!(code, 1);
+    for part in [
+        "≠ /P/Speed  I-SIGNAL  [all.arxml]\n",
+        "      -      \"LENGTH\": \"8\"\n      +      \"LENGTH\": \"16\"\n",
+        "⇄ /Q/Diag  I-SIGNAL  [all.arxml → diag.arxml]  moved from /P/Diag",
+        "→ /P/Rain  I-SIGNAL  [all.arxml]",
+        "1 same, 1 changed, 1 moved, 0 with only references following a move, 0 left only, 1 right only",
+    ] {
+        assert!(out.contains(part), "{part}\n{out}");
+    }
+    let (code, out) = compare("l", "r", &["--json"]);
+    let value = json_of(&out);
+    assert_eq!((code, value["identical"].as_bool(), value["summary"]["changed"].as_u64()), (1, Some(false), Some(1)));
+    let moved = &value["elements"][2];
+    assert_eq!((moved["leftPath"].as_str(), moved["rightPath"].as_str()), (Some("/P/Diag"), Some("/Q/Diag")));
+    assert_eq!(moved["rightFiles"][0], "diag.arxml");
+    // The usual patterns choose the files.
+    assert_eq!(compare("split", "l", &["-x", "sub"]).0, 1);
+
+    // Files that cannot be read make the result incomplete, not equal.
+    fs::write(dir.path().join("split/broken.arxml"), "<AUTOSAR>").unwrap();
+    let (code, out) = compare("l", "split", &[]);
+    assert_eq!(code, 2);
+    assert!(out.contains("! broken.arxml (right): ARXML"), "{out}");
+    assert_eq!(json_of(&compare("l", "split", &["--json"]).1)["problems"][0]["path"], "broken.arxml");
+    // Nor is a comparison of nothing, or one with options it would not follow.
+    fs::create_dir(dir.path().join("none")).unwrap();
+    assert_eq!(compare("none", "none", &[]).0, 2);
+    for option in ["--raw", "--quick", "--ignore-case", "--metadata"] {
+        assert_eq!(compare("l", "split", &[option]).0, 2, "{option}");
+    }
+}
