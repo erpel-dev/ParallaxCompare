@@ -43,6 +43,8 @@ fn main() {
             commands::compare_arxml_project,
             commands::close_arxml_project,
             commands::open_arxml_element,
+            commands::locate_arxml_element,
+            commands::save_arxml_report,
             commands::expand,
             commands::copy_entries,
             commands::delete_entries,

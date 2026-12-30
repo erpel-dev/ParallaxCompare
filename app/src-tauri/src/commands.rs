@@ -864,7 +864,7 @@ pub async fn open_arxml_element(
         let texts = [element.text(0), element.text(1)];
         let exists = [texts[0].is_some(), texts[1].is_some()];
         let [left, right] = texts.map(|t| text::decode(t.unwrap_or_default().as_bytes()));
-        let edit = EditSession::new(left, right, DiffOptions { keyed: true, ..Default::default() });
+        let edit = EditSession::new(left, right, DiffOptions { outline: true, ..Default::default() });
         let diff = edit.diff();
         let info = ArxmlElementDiff {
             id: 0,
@@ -877,7 +877,7 @@ pub async fn open_arxml_element(
             session: session.clone(),
             path: String::new(),
             edit,
-            syntax: Some("JSON".into()),
+            syntax: Some("YAML".into()),
             highlighters: None,
             editable: [false, false],
             exists,
@@ -894,6 +894,59 @@ pub async fn open_arxml_element(
     let diff_id = state.id();
     state.diffs.lock().insert(diff_id, Arc::new(Mutex::new(diff)));
     Ok(ArxmlElementDiff { id: diff_id, ..info })
+}
+
+/// The row of a file comparison that shows an element of an ARXML project, on the right
+/// if it is there: `paths` are its AUTOSAR paths on both sides.
+#[tauri::command]
+pub async fn locate_arxml_element(
+    state: State<'_, AppState>,
+    id: u64,
+    paths: [Option<String>; 2],
+    tag: String,
+) -> CmdResult<Option<u32>> {
+    let diff = state.diff(id)?;
+    blocking(move || {
+        let fd = diff.lock();
+        Ok(SIDES.into_iter().rev().find_map(|side| {
+            let line = convert::locate_arxml(&fd.edit.doc(side).text, paths[side as usize].as_ref()?, &tag)?;
+            Some(fd.edit.row_of_line(side, line))
+        }))
+    })
+    .await
+}
+
+/// Writes the result of an ARXML project comparison to a file, in the format that its
+/// ending names. With `fresh`, a file that is there already is left alone: nobody was
+/// asked about it.
+#[tauri::command]
+pub async fn save_arxml_report(
+    state: State<'_, AppState>,
+    id: u64,
+    project: u64,
+    path: String,
+    fresh: bool,
+    options: CompareOptions,
+) -> CmdResult<()> {
+    use arxml_project::report;
+    let session = state.session(id)?;
+    let result = session.arxml.lock().as_ref().filter(|(p, _)| *p == project).map(|(_, p)| p.clone());
+    let result = result.ok_or("The ARXML project was compared again.")?;
+    blocking(move || {
+        let format = report::Format::of(&path).ok_or("A report is a .html or a .csv file.")?;
+        let name = |s: &Source| match &s.info.rev {
+            Some(rev) => format!("{} @ {rev}", s.info.display),
+            None => s.info.display.clone(),
+        };
+        let names = [name(&session.left), name(&session.right)];
+        let text = report::write(&result, [&names[0], &names[1]], &options.arxml.describe(), format);
+        let mut file = std::fs::OpenOptions::new();
+        let file = if fresh { file.write(true).create_new(true) } else { file.write(true).create(true).truncate(true) };
+        file.open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+            .map_err(|e| format!("{path}: {e}"))
+    })
+    .await
 }
 
 #[tauri::command]

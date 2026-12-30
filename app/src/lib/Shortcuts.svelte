@@ -1,6 +1,6 @@
 <script lang="ts" module>
   /** The keys of each view, grouped the same way in all of them. */
-  export type ShortcutView = "folder" | "text" | "merge" | "other";
+  export type ShortcutView = "folder" | "text" | "merge" | "arxml" | "other";
 
   const shared: [string, string][] = [
     ["Command palette", "Ctrl+K · F1"],
@@ -36,6 +36,13 @@
         ["Move", [["Previous / next conflict", "F7 · F8"]]],
         ["Resolve", [["Take local / remote", "Alt+← · Alt+→"], ["Take both", "Alt+↓"], ["Keep the base", "Alt+↑"], ["Syntax-aware solution", "Alt+S"], ["Edit a result line", "click"]]],
         ["Change", [["Undo / redo", "Ctrl+Z · Ctrl+Y"], ["Save the result", "Ctrl+S"]]],
+      ],
+    },
+    arxml: {
+      title: "ARXML project",
+      groups: [
+        ["Move", [["Previous / next element", "F7 · F8"], ["Up / down in the list", "↑ · ↓"], ["Compare the files of the element", "Enter"], ["Compare again", "F5"]]],
+        ["Find", [["Find elements", "Ctrl+F"], ["Clear the search (in its field)", "Esc"]]],
       ],
     },
     other: { title: "Everywhere", groups: [] },

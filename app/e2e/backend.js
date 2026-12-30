@@ -14,7 +14,7 @@
   const scenario = new URLSearchParams(location.search);
   const project = scenario.has("arxml-project");
   const arxml = scenario.has("arxml") || project;
-  const element = (status, tag, left, right, files, more = {}) => ({ status, tag, paths: [left, right], files, movedFile: false, movedPackage: false, ...more });
+  const element = (status, tag, left, right, files, more = {}) => ({ status, tag, paths: [left, right], files, movedFile: false, movedPackage: false, renamed: false, variant: null, brief: null, packageMove: null, ...more });
   let projects = 40;
   const firmware = scenario.has("firmware");
   const manyPairs = scenario.has("many-pairs");
@@ -184,7 +184,7 @@
       id: left.path === "/work/left" ? 1 : 3,
       left: source(left.path),
       right: source(right.path),
-      isFile: left.path.endsWith(".txt"),
+      isFile: /\.(txt|arxml)$/.test(left.path),
     }),
     close_session: () => null,
     side_source: ({ left, rel }) => ({ type: "local", path: `/work/${left ? "left" : "right"}/${rel}` }),
@@ -200,12 +200,15 @@
       sameModel: false,
       files: [["com.arxml", "types.arxml"], ["com.arxml", "diag.arxml", "types.arxml"]],
       renamed: [],
-      summary: { elements: [9, 9], same: 5, changed: options.arxml.uuids ? 1 : 2, moved: 2, references: 0, leftOnly: 0, rightOnly: 0 },
+      packageMoves: [{ from: "/Units", to: "/Shared/Units", elements: 2, whole: true }],
+      summary: { elements: [11, 11], same: 5, changed: options.arxml.uuids ? 1 : 2, moved: 4, renamed: 0, references: 0, leftOnly: 0, rightOnly: 0, onlyIds: options.arxml.uuids ? 0 : 1 },
       elements: [
-        element("changed", "I-SIGNAL", "/Com/Signals/Speed", "/Com/Signals/Speed", [[0], [0]]),
+        element("changed", "I-SIGNAL", "/Com/Signals/Speed", "/Com/Signals/Speed", [[0], [0]], { brief: "LENGTH 3 → 7" }),
         element("moved", "I-SIGNAL", "/Com/Signals/Diag", "/Com/Signals/Diag", [[0], [1]], { movedFile: true }),
         ...(options.arxml.uuids ? [] : [element("changed", "I-SIGNAL", "/Com/Signals/Wiper", "/Com/Signals/Wiper", [[0], [0]])]),
         element("moved", "COMPU-METHOD", "/Types/Linear", "/Shared/Linear", [[1], [2]], { movedPackage: true }),
+        element("moved", "UNIT", "/Units/Kmh", "/Shared/Units/Kmh", [[1], [2]], { movedPackage: true, packageMove: 0 }),
+        element("moved", "UNIT", "/Units/Volt", "/Shared/Units/Volt", [[1], [2]], { movedPackage: true, packageMove: 0 }),
       ],
       problems: [{ side: 1, path: "broken.arxml", message: "ARXML: unclosed element" }],
       conflicts: [],
@@ -220,6 +223,8 @@
         stats: { changed: equal ? 0 : 1, added: 0, removed: 0, minor: 0 },
       };
     },
+    locate_arxml_element: () => 1,
+    save_arxml_report: () => null,
     cancel_compare: () => rejectRefresh?.("cancelled"),
     compare_pairs: ({ pairs }) => {
       const result = pairs.map(([, right]) => ({ status: changedPairs.has(right.split("/").at(-1)) ? "different" : "same", message: null }));
@@ -281,6 +286,7 @@
       };
     },
     "plugin:dialog|open": () => "/build/ecu.map",
+    "plugin:dialog|save": () => "/work/result",
     file_rows: ({ id, start, count }) => (id === 4 ? ecucRows : fileRows).slice(start, start + count),
     search_diff: ({ query, options: { side } }) => {
       const hits = query === "needle" && side !== "left" ? [{ row: 1, side: 1, start: 0, end: 6 }] : [];

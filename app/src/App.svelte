@@ -25,7 +25,7 @@
   import type { RowSide } from "./lib/tree";
   import type { ViewState } from "./lib/viewState";
   import { baseName } from "./lib/format";
-  import { sameOptions } from "./lib/arxmlProject";
+  import { sameOptions, type ArxmlPlace } from "./lib/arxmlProject";
 
   interface Request {
     left: SourceSpec;
@@ -57,6 +57,10 @@
     path: string;
     /** What the folder comparison it was opened from ignores in ARXML files. */
     arxml?: ArxmlIgnore;
+    /** The element to show, for a file opened from an ARXML project comparison. */
+    place?: ArxmlPlace;
+    /** For two files of an ARXML project: which, to find this tab again. */
+    pair?: string;
     /** Set for a comparison of two files; a file opened from a folder comparison shares that session. */
     request?: Request;
     dirty?: boolean;
@@ -206,7 +210,7 @@
     clearErrors();
   }
 
-  async function start(request: Request, replaceKey?: number, inlineError = false) {
+  async function start(request: Request, replaceKey?: number, inlineError = false, as: Partial<Pick<TextTab, "title" | "arxml" | "place" | "pair">> = {}) {
     const form = tabs.find((t) => t.key === replaceKey);
     if (replaceKey !== undefined && !form) return;
     try {
@@ -215,7 +219,7 @@
         api.closeSession(session.id);
         return;
       }
-      const tab = sessionTab(session, request);
+      const tab = Object.assign(sessionTab(session, request), as);
       const index = tabs.findIndex((t) => t.key === replaceKey);
       if (index >= 0) tabs[index] = tab;
       else tabs.push(tab);
@@ -405,6 +409,24 @@
     }
   }
 
+  /** Compares two files of an ARXML project that have other names, or shows the tab that does. */
+  async function compareArxmlFiles(tab: FolderTab, left: string, right: string, arxml: ArxmlIgnore, place?: ArxmlPlace) {
+    const pair = JSON.stringify([tab.session.id, left, right]);
+    const existing = tabs.find((t): t is TextTab => t.kind === "text" && t.pair === pair);
+    if (existing) {
+      existing.place = place;
+      active = existing.key;
+      return;
+    }
+    try {
+      const [l, r] = await Promise.all([api.sideSource(tab.session.id, true, left), api.sideSource(tab.session.id, false, right)]);
+      const title = baseName(left) === baseName(right) ? baseName(left) : `${baseName(left)} ↔ ${baseName(right)}`;
+      await start({ left: l, right: r, options: tab.request.options, mergeBase: false }, undefined, false, { title, arxml, place, pair });
+    } catch (e) {
+      notify(String(e));
+    }
+  }
+
   /** Opens a 3-way merge in a new tab, or shows the one already open for that file. */
   function openMerge(request: MergeRequest, title: string, replaceKey?: number) {
     const same = (t: Tab) =>
@@ -456,13 +478,14 @@
     if (!tabs.length) newTab();
   }
 
-  function openFile(session: SessionInfo, path: string, arxml: ArxmlIgnore) {
-    const existing = tabs.find((t) => t.kind === "text" && t.session.id === session.id && t.path === path);
+  function openFile(session: SessionInfo, path: string, arxml: ArxmlIgnore, place?: ArxmlPlace) {
+    const existing = tabs.find((t): t is TextTab => t.kind === "text" && t.session.id === session.id && t.path === path);
     if (existing) {
+      if (place) existing.place = place;
       active = existing.key;
       return;
     }
-    add({ key: nextKey++, kind: "text", title: baseName(path), session, path, arxml });
+    add({ key: nextKey++, kind: "text", title: baseName(path), session, path, arxml, place });
   }
 
   /** Compares the ARXML files of a folder comparison as one model; with other options, anew. */
@@ -582,7 +605,7 @@
   });
   const shortcutView = $derived.by((): ShortcutView => {
     const kind = tabs.find((t) => t.key === active)?.kind;
-    return kind === "folder" ? "folder" : kind === "text" ? "text" : kind === "merge" ? "merge" : "other";
+    return kind === "folder" ? "folder" : kind === "text" || kind === "merge" || kind === "arxml" ? kind : "other";
   });
   const typing = (t: EventTarget | null) =>
     t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || (t instanceof HTMLElement && t.isContentEditable);
@@ -750,8 +773,8 @@
             session={tab.session}
             options={tab.options}
             onFolder={() => parent && (active = parent.key)}
-            onOpenFile={(p, arxml) => openFile(tab.session, p, arxml)}
-            onCompareFiles={(left, right) => parent && compareRows(parent, { left: true, path: left }, { left: false, path: right })}
+            onOpenFile={(p, arxml, place) => openFile(tab.session, p, arxml, place)}
+            onCompareFiles={(left, right, arxml, place) => parent && compareArxmlFiles(parent, left, right, arxml, place)}
           />
         {:else if tab.kind === "folder"}
           <FolderView
@@ -774,6 +797,7 @@
             session={tab.session}
             path={tab.path}
             arxml={tab.arxml}
+            place={tab.place}
             onDirty={(d) => (tab.dirty = d)}
             onSwap={() => swap(tab)}
             edit={sideEdits(tab)}
