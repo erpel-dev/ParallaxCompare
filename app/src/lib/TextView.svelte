@@ -37,6 +37,7 @@
   import Menu, { type MenuItem, type MenuContext } from "./Menu.svelte";
   import type { Command } from "./commands";
   import ArxmlOptions from "./ArxmlOptions.svelte";
+  import type { ArxmlPlace } from "./arxmlProject";
   import Dropdown from "./Dropdown.svelte";
   import Nav, { type NavActions } from "./Nav.svelte";
   import PathBar, { type SideEdit } from "./PathBar.svelte";
@@ -55,6 +56,7 @@
     edit,
     nav,
     restore,
+    place,
   }: {
     session: SessionInfo;
     path: string;
@@ -66,6 +68,8 @@
     nav?: NavActions;
     /** How the comparison this one replaced was shown: scroll position, selected row, view. */
     restore?: TextViewState;
+    /** An element of an ARXML project to select, opened from there. */
+    place?: ArxmlPlace;
   } = $props();
 
   const ROW = 19;
@@ -365,6 +369,28 @@
     threadsShown = true;
     if (f.thread !== undefined) goToThread(f.thread);
     else if (f.line !== undefined) goToHeadLine(f.line);
+  });
+
+  // An element of an ARXML project is selected once this file is loaded, and again
+  // when it is asked for again.
+  let placed = 0;
+  $effect(() => {
+    if (!place || place.n === placed || !info || loading) return;
+    const { id } = info;
+    placed = place.n;
+    api.locateArxmlElement(id, place.paths, place.tag).then(
+      (row) => {
+        if (row === null || info?.id !== id) return;
+        if (!projection.contains(row)) showAllRows();
+        selected = row;
+        anchor = null;
+        tick().then(() => {
+          reveal(row);
+          keepFocus();
+        });
+      },
+      () => {},
+    );
   });
 
   /** The view's width: narrow windows get short buttons and one filter menu. */

@@ -490,3 +490,128 @@ fn arxml_details_can_be_ignored() {
         out.lines().filter(|l| l.starts_with(['-', '+']) && !l.starts_with("---") && !l.starts_with("+++")).collect();
     assert_eq!(changed.len(), 2, "{out}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_arxml_report_keeps_previous_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("model.arxml");
+    let report = dir.path().join("report.html");
+    fs::write(&input, "<AUTOSAR/>").unwrap();
+    fs::write(&report, "previous report").unwrap();
+    // The HTML page exceeds the file size limit even for an empty project.
+    let out = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_parallax"))
+        .args([&input, &input])
+        .args(["--arxml-project", "--report"])
+        .arg(&report)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(report).unwrap(), "previous report");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn arxml_projects_are_compared_as_one_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let signal = |name: &str, length: u32| {
+        format!("<I-SIGNAL><SHORT-NAME>{name}</SHORT-NAME><LENGTH>{length}</LENGTH></I-SIGNAL>")
+    };
+    let write = |side: &str, file: &str, package: &str, elements: &[String]| {
+        let path = dir.path().join(side).join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let elements = elements.concat();
+        fs::write(
+            path,
+            format!(
+                "<AUTOSAR><AR-PACKAGES><AR-PACKAGE><SHORT-NAME>{package}</SHORT-NAME><ELEMENTS>{elements}</ELEMENTS></AR-PACKAGE></AR-PACKAGES></AUTOSAR>"
+            ),
+        )
+        .unwrap();
+    };
+    let side = |s: &str| dir.path().join(s).to_str().unwrap().to_string();
+    let compare = |l: &str, r: &str, more: &[&str]| {
+        parallax(&[&[side(l).as_str(), side(r).as_str(), "--arxml-project"], more].concat())
+    };
+    write("l", "all.arxml", "P", &[signal("Speed", 8), signal("Diag", 64), signal("Door", 2)]);
+    // Spread over other files: another tree, the same model.
+    write("split", "all.arxml", "P", &[signal("Speed", 8), signal("Door", 2)]);
+    write("split", "sub/diag.arxml", "P", &[signal("Diag", 64)]);
+    assert_eq!(parallax(&[&side("l"), &side("split")]).0, 1);
+    let (code, out) = compare("l", "split", &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("⇄ /P/Diag  I-SIGNAL  [all.arxml → sub/diag.arxml]"), "{out}");
+    assert!(out.contains("same model") && !out.contains("/P/Speed"), "{out}");
+    assert!(compare("l", "split", &["--all"]).1.contains("= /P/Speed"));
+    // One file against the files it was split into.
+    let (code, out) = parallax(&[&side("l/all.arxml"), &side("split"), "--arxml-project"]);
+    assert_eq!(code, 0, "{out}");
+
+    // A changed, a moved and a new element.
+    write("r", "all.arxml", "P", &[signal("Speed", 16), signal("Door", 2), signal("Rain", 1)]);
+    write("r", "diag.arxml", "Q", &[signal("Diag", 64)]);
+    let (code, out) = compare("l", "r", &["-U0"]);
+    assert_eq!(code, 1);
+    for part in [
+        "≠ /P/Speed  I-SIGNAL  [all.arxml]\n",
+        "      -LENGTH: 8\n      +LENGTH: 16\n",
+        "⇄ /Q/Diag  I-SIGNAL  [all.arxml → diag.arxml]  moved from /P/Diag",
+        "→ /P/Rain  I-SIGNAL  [all.arxml]",
+        "1 same, 1 changed, 1 moved, 0 renamed, 0 with only references following a move, 0 left only, 1 right only",
+    ] {
+        assert!(out.contains(part), "{part}\n{out}");
+    }
+    let (code, out) = compare("l", "r", &["--json"]);
+    let value = json_of(&out);
+    assert_eq!((code, value["identical"].as_bool(), value["summary"]["changed"].as_u64()), (1, Some(false), Some(1)));
+    let moved = &value["elements"][2];
+    assert_eq!((moved["leftPath"].as_str(), moved["rightPath"].as_str()), (Some("/P/Diag"), Some("/Q/Diag")));
+    assert_eq!(moved["rightFiles"][0], "diag.arxml");
+    assert_eq!(value["elements"][1]["differences"].as_str(), Some("LENGTH 8 → 16"), "{value}");
+    // The same as a file, next to the usual output.
+    let report = dir.path().join("report.CSV");
+    let (code, out) = compare("l", "r", &["--report", report.to_str().unwrap()]);
+    assert_eq!((code, out.contains("≠ /P/Speed")), (1, true));
+    let text = fs::read_to_string(&report).unwrap();
+    assert!(text.contains("Moved,/Q/Diag,I-SIGNAL,,,/P/Diag,all.arxml,diag.arxml"), "{text}");
+    assert_eq!(compare("l", "r", &["--report", "report.txt"]).0, 2);
+    assert_eq!(parallax(&[&side("l"), &side("r"), "--report", report.to_str().unwrap()]).0, 2);
+    // A package that moved with all its elements is one line.
+    write("q", "all.arxml", "Q", &[signal("Speed", 8), signal("Diag", 64), signal("Door", 2)]);
+    let out = compare("l", "q", &[]).1;
+    assert!(out.contains("⇄ /P → /Q  3 elements\n") && !out.contains("/Q/Diag"), "{out}");
+    assert!(compare("l", "q", &["--all"]).1.contains("⇄ /Q/Diag"));
+    // The usual patterns choose the files.
+    assert_eq!(compare("split", "l", &["-x", "sub"]).0, 1);
+
+    // Files that cannot be read make the result incomplete, not equal.
+    fs::write(dir.path().join("split/broken.arxml"), "<AUTOSAR>").unwrap();
+    let (code, out) = compare("l", "split", &[]);
+    assert_eq!(code, 2);
+    assert!(out.contains("! broken.arxml (right): ARXML"), "{out}");
+    let value = json_of(&compare("l", "split", &["--json"]).1);
+    assert_eq!((&value["problems"][0]["path"], &value["identical"]), (&"broken.arxml".into(), &false.into()));
+    for side in ["bad", "worse"] {
+        fs::create_dir(dir.path().join(side)).unwrap();
+        fs::write(dir.path().join(side).join("broken.arxml"), "<AUTOSAR>").unwrap();
+    }
+    let (code, out) = compare("bad", "worse", &["--json"]);
+    assert_eq!((code, json_of(&out)["identical"].as_bool()), (2, Some(false)));
+    // A single file has no relative path. The report still identifies its side.
+    write("conflict", "dup.arxml", "P", &[signal("A", 1), signal("A", 2)]);
+    let (code, out) =
+        compare("bad/broken.arxml", "conflict/dup.arxml", &["--json", "--report", report.to_str().unwrap()]);
+    assert_eq!(code, 2);
+    assert!(json_of(&out)["problems"][0]["path"].as_str().unwrap().ends_with("broken.arxml"));
+    let csv = fs::read_to_string(&report).unwrap();
+    assert!(csv.lines().any(|s| s.starts_with("Not read,") && s.contains("broken.arxml")));
+    assert!(csv.lines().any(|s| s.starts_with("Defined differently,") && s.contains("dup.arxml")));
+    // Nor is a comparison of nothing, or one with options it would not follow.
+    fs::create_dir(dir.path().join("none")).unwrap();
+    assert_eq!(compare("none", "none", &[]).0, 2);
+    for option in ["--raw", "--quick", "--ignore-case", "--metadata"] {
+        assert_eq!(compare("l", "split", &[option]).0, 2, "{option}");
+    }
+}

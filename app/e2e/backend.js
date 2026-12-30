@@ -12,7 +12,10 @@
   // equal/: identical, with a folder inside. mixed/: one changed file, one only
   // on the left, an identical folder. odd/: names with a tab and a line break.
   const scenario = new URLSearchParams(location.search);
-  const arxml = scenario.has("arxml");
+  const project = scenario.has("arxml-project");
+  const arxml = scenario.has("arxml") || project;
+  const element = (status, tag, left, right, files, more = {}) => ({ status, tag, paths: [left, right], files, movedFile: false, movedPackage: false, renamed: false, variant: null, brief: null, packageMove: null, ...more });
+  let projects = 40;
   const firmware = scenario.has("firmware");
   const manyPairs = scenario.has("many-pairs");
   const movedNames = manyPairs ? [...names(24, "a-same-"), ...names(24, "z-changed-")] : ["same\nname.txt", "changed-move.txt"];
@@ -21,7 +24,7 @@
   const large = () => folder("", [
     folder("big", Array.from({ length: 60000 }, (_, i) => (i % 2 ? pair(`f${i}.txt`, "different") : orphan(`g${i}.txt`, true)))),
   ]);
-  const root = firmware ? folder("", [pair("ecu.hex", "different")]) : arxml ? folder("", [pair("metadata.arxml", "different")]) : scenario.has("large") ? large() : scenario.has("tree-order") ? folder("", [
+  const root = firmware ? folder("", [pair("ecu.hex", "different")]) : arxml ? folder("", [pair("metadata.arxml", "different"), ...(project ? names(9, "lib").map((n) => folder(n, [pair("a.txt")])) : [])]) : scenario.has("large") ? large() : scenario.has("tree-order") ? folder("", [
     folder("z-folder", [pair("inside.txt", "different")]),
     pair("a-same.txt"),
     pair("b-later.txt", "different"),
@@ -181,7 +184,7 @@
       id: left.path === "/work/left" ? 1 : 3,
       left: source(left.path),
       right: source(right.path),
-      isFile: left.path.endsWith(".txt"),
+      isFile: /\.(txt|arxml)$/.test(left.path),
     }),
     close_session: () => null,
     side_source: ({ left, rel }) => ({ type: "local", path: `/work/${left ? "left" : "right"}/${rel}` }),
@@ -190,8 +193,45 @@
         holdRefresh = false;
         return new Promise((_, reject) => (rejectRefresh = reject));
       }
-      return { root: view(root, false), summary: summary() };
+      return { root: view(root, false), summary: summary(), arxml };
     },
+    compare_arxml_project: ({ options }) => ({
+      id: ++projects,
+      sameModel: false,
+      files: [["com.arxml", "types.arxml"], ["com.arxml", "diag.arxml", "types.arxml"]],
+      renamed: [],
+      packageMoves: [{ from: "/Units", to: "/Shared/Units", elements: 2, whole: true }],
+      summary: { elements: [11, 11], same: 5, changed: options.arxml.uuids ? 1 : 2, moved: 4, renamed: 0, references: 0, leftOnly: 0, rightOnly: 0, onlyIds: options.arxml.uuids ? 0 : 1 },
+      elements: [
+        element("changed", "I-SIGNAL", "/Com/Signals/Speed", "/Com/Signals/Speed", [[0], [0]], { brief: "LENGTH 3 → 7" }),
+        element("moved", "I-SIGNAL", "/Com/Signals/Diag", "/Com/Signals/Diag", [[0], [1]], { movedFile: true }),
+        ...(options.arxml.uuids ? [] : [element("changed", "I-SIGNAL", "/Com/Signals/Wiper", "/Com/Signals/Wiper", [[0], [0]])]),
+        element("moved", "COMPU-METHOD", "/Types/Linear", "/Shared/Linear", [[1], [2]], { movedPackage: true }),
+        element("moved", "UNIT", "/Units/Kmh", "/Shared/Units/Kmh", [[1], [2]], { movedPackage: true, packageMove: 0 }),
+        element("moved", "UNIT", "/Units/Volt", "/Shared/Units/Volt", [[1], [2]], { movedPackage: true, packageMove: 0 }),
+      ],
+      problems: [{ side: 1, path: "broken.arxml", message: "ARXML: unclosed element" }],
+      conflicts: [],
+    }),
+    // Moved elements are equal, the others differ in the second line.
+    open_arxml_element: ({ index }) => {
+      if (scenario.has("sparse")) {
+        const rowRuns = [0, 1000, 2000, 3000].flatMap((start) => [
+          { start, end: start + 999, kind: "equal" },
+          { start: start + 999, end: start + 1000, kind: "changed" },
+        ]);
+        return { id: 5, rows: 4000, rowRuns, stats: { changed: 4, added: 0, removed: 0, minor: 0 } };
+      }
+      const equal = index % 2 === 1;
+      return {
+        id: equal ? 4 : 2,
+        rows: equal ? ecucRows.length : fileRows.length,
+        rowRuns: [{ start: 0, end: 1, kind: "equal" }, ...(equal ? [] : [{ start: 1, end: 2, kind: "changed" }])],
+        stats: { changed: equal ? 0 : 1, added: 0, removed: 0, minor: 0 },
+      };
+    },
+    locate_arxml_element: () => 1,
+    save_arxml_report: () => null,
     cancel_compare: () => rejectRefresh?.("cancelled"),
     compare_pairs: ({ pairs }) => {
       const result = pairs.map(([, right]) => ({ status: changedPairs.has(right.split("/").at(-1)) ? "different" : "same", message: null }));
@@ -253,7 +293,15 @@
       };
     },
     "plugin:dialog|open": () => "/build/ecu.map",
-    file_rows: ({ id, start, count }) => (id === 4 ? ecucRows : fileRows).slice(start, start + count),
+    "plugin:dialog|save": () => "/work/result",
+    file_rows: ({ id, start, count }) => {
+      if (id !== 5) return (id === 4 ? ecucRows : fileRows).slice(start, start + count);
+      return Array.from({ length: Math.min(count, 4000 - start) }, (_, i) => {
+        const n = start + i;
+        const changed = n % 1000 === 999;
+        return { k: changed ? "changed" : "equal", l: line(n, "value"), r: line(n, changed ? "new " + n : "value") };
+      });
+    },
     search_diff: ({ query, options: { side } }) => {
       const hits = query === "needle" && side !== "left" ? [{ row: 1, side: 1, start: 0, end: 6 }] : [];
       const result = { hits, truncated: false };

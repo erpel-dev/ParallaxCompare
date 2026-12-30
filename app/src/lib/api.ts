@@ -274,6 +274,64 @@ export interface Summary {
 export interface CompareResult {
   root: Node;
   summary: Summary;
+  /** There are ARXML files, which can be compared as one model. */
+  arxml?: boolean;
+}
+
+export type ArxmlStatus = "changed" | "moved" | "renamed" | "references" | "leftOnly" | "rightOnly";
+
+/** An element that differs between two ARXML projects. */
+export interface ArxmlElement {
+  status: ArxmlStatus;
+  /** The XML element, e.g. `I-SIGNAL`; `AUTOSAR` for what is outside the packages. */
+  tag: string;
+  paths: [string | null, string | null];
+  /** Places in `ArxmlProject.files`. */
+  files: [number[], number[]];
+  movedFile: boolean;
+  movedPackage: boolean;
+  renamed: boolean;
+  /** The label or condition of its variation point, when it has several variants. */
+  variant: string | null;
+  /** What differs, in a few words: `LENGTH 3 → 7`. */
+  brief: string | null;
+  /** The package it moved with, as a place in `ArxmlProject.packageMoves`. */
+  packageMove: number | null;
+}
+
+/** All ARXML files of each side, compared as the one model they describe. */
+export interface ArxmlProject {
+  id: number;
+  /** Never when there are `problems`: what could not be read may differ. */
+  sameModel: boolean;
+  files: [string[], string[]];
+  renamed: [number, number][];
+  packageMoves: { from: string; to: string; elements: number; whole: boolean }[];
+  summary: {
+    elements: [number, number];
+    same: number;
+    changed: number;
+    moved: number;
+    renamed: number;
+    references: number;
+    leftOnly: number;
+    rightOnly: number;
+    /** Of the changed ones, those that differ only in UUIDs, timestamps and checksums. */
+    onlyIds: number;
+  };
+  elements: ArxmlElement[];
+  /** Files that could not be read; their elements are missing. */
+  problems: { side: 0 | 1; path: string; message: string }[];
+  /** Elements that one side defines more than once, differently. */
+  conflicts: { side: 0 | 1; path: string; tag: string; files: number[] }[];
+}
+
+export interface ArxmlElementDiff {
+  /** For `fileRows` and `closeFileDiff`. */
+  id: number;
+  rows: number;
+  rowRuns: RowRun[];
+  stats: { changed: number; added: number; removed: number; minor: number };
 }
 
 export interface CompareOptions {
@@ -773,6 +831,17 @@ export const api = {
   /** `invalidate`: a refresh, which reads cached archives and folder snapshots again. */
   runCompare: (id: number, options: CompareOptions, invalidate = false, runId = 0) =>
     invoke<CompareResult>("run_compare", { id, options, invalidate, runId }),
+  compareArxmlProject: (id: number, options: CompareOptions, invalidate = false) =>
+    invoke<ArxmlProject>("compare_arxml_project", { id, options, invalidate }),
+  closeArxmlProject: (id: number) => invoke<void>("close_arxml_project", { id }),
+  openArxmlElement: (id: number, project: number, index: number) =>
+    invoke<ArxmlElementDiff>("open_arxml_element", { id, project, index }),
+  /** The row of a file comparison that shows an element. */
+  locateArxmlElement: (id: number, paths: [string | null, string | null], tag: string) =>
+    invoke<number | null>("locate_arxml_element", { id, paths, tag }),
+  /** `fresh`: only as a new file. */
+  saveArxmlReport: (id: number, project: number, path: string, fresh: boolean, options: CompareOptions) =>
+    invoke<void>("save_arxml_report", { id, project, path, fresh, options }),
   cancelCompare: (id: number) => invoke<void>("cancel_compare", { id }),
   /** The entries of a folder that came without them; `deep`: with everything below it. */
   expand: (id: number, path: string, options: CompareOptions, deep = false) =>

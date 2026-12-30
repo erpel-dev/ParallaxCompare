@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { countFiles, flatten, matchingFolders, refreshTarget } from '../src/lib/tree.ts';
+import { countFiles, flatten, holdsArxml, matchingFolders, refreshTarget } from '../src/lib/tree.ts';
 import type { Node, Side } from '../src/lib/api.ts';
 
 const dir: Side = { kind: 'dir', size: 0, mtime: null };
@@ -39,4 +39,12 @@ test('filters show them only where identical files are shown', () => {
 test('a change inside one is refreshed at the folder', () => {
   assert.equal(refreshTarget(root, 'equal/deep/file.txt'), 'equal');
   assert.equal(refreshTarget(root, 'mixed/b.txt'), 'mixed/b.txt');
+});
+
+test('ARXML files are found among the loaded entries, whatever their case', () => {
+  const entry = (name: string, side = file, children?: Node[]): Node => ({ name, left: null, right: side, status: 'rightOnly', children });
+  assert.equal(holdsArxml(root), false);
+  assert.equal(holdsArxml(entry('sub', dir, [entry('a.txt'), entry('Com.ARXML')])), true);
+  // A folder by that name, a name that is only the extension, another extension.
+  for (const other of [entry('x.arxml', dir, []), entry('.arxml'), entry('x.arxml.bak')]) assert.equal(holdsArxml(other), false);
 });

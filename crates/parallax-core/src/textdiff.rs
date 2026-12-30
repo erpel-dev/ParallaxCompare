@@ -38,11 +38,21 @@ pub struct DiffOptions {
     /// Set by views whose text is such a tree (ECUC values), not by the user.
     #[serde(skip)]
     pub keyed: bool,
+    /// The same for a tree written as indented lines, `TAG: value` or `TAG name`
+    /// (elements of an ARXML project).
+    #[serde(skip)]
+    pub outline: bool,
 }
 
 impl Default for DiffOptions {
     fn default() -> Self {
-        DiffOptions { whitespace: WhitespaceMode::Exact, ignore_case: false, histogram: false, keyed: false }
+        DiffOptions {
+            whitespace: WhitespaceMode::Exact,
+            ignore_case: false,
+            histogram: false,
+            keyed: false,
+            outline: false,
+        }
     }
 }
 
@@ -152,10 +162,12 @@ fn normalize_line<'a>(line: &'a str, opts: &DiffOptions) -> Cow<'a, str> {
 
 pub fn diff_docs(left: &TextDoc, right: &TextDoc, opts: &DiffOptions) -> TextDiff {
     let mut interner = Interner::new(left.len().max(right.len()));
-    let (before, after) = if opts.keyed {
+    let by_place = opts.keyed || opts.outline;
+    let (before, after) = if by_place {
         let mut paths = TreePaths::default();
-        let before = compact_tree_keys(left, &mut paths).into_iter().map(|k| interner.intern(Key::Tree(k))).collect();
-        let after = compact_tree_keys(right, &mut paths).into_iter().map(|k| interner.intern(Key::Tree(k))).collect();
+        let tree_keys = if opts.outline { outline_keys } else { compact_tree_keys };
+        let before = tree_keys(left, &mut paths).into_iter().map(|k| interner.intern(Key::Tree(k))).collect();
+        let after = tree_keys(right, &mut paths).into_iter().map(|k| interner.intern(Key::Tree(k))).collect();
         (before, after)
     } else {
         let before = (0..left.len()).map(|i| interner.intern(Key::Text(normalize_line(left.line(i), opts)))).collect();
@@ -184,7 +196,7 @@ pub fn diff_docs(left: &TextDoc, right: &TextDoc, opts: &DiffOptions) -> TextDif
                 RowKind::Changed
             } else if a == b {
                 RowKind::Equal
-            } else if !opts.keyed || same_member(a, b, opts) {
+            } else if !by_place || opts.keyed && same_member(a, b, opts) {
                 stats.minor += 1;
                 RowKind::Minor
             } else {
@@ -201,7 +213,7 @@ pub fn diff_docs(left: &TextDoc, right: &TextDoc, opts: &DiffOptions) -> TextDif
         push_equal(&mut rows, &mut stats, hunk.before.start, &mut l, &mut r);
         let (n, m) = (hunk.before.len() as u32, hunk.after.len() as u32);
         // Keyed lines pair only by their key: what is left is on one side only.
-        let paired = if opts.keyed { 0 } else { n.min(m) };
+        let paired = if by_place { 0 } else { n.min(m) };
         for i in 0..paired {
             rows.push(Row { left: Some(l + i), right: Some(r + i), kind: RowKind::Changed });
         }
@@ -297,6 +309,56 @@ fn compact_tree_keys<'a>(doc: &'a TextDoc, paths: &mut TreePaths<'a>) -> Vec<[u8
         };
         let occurrence = seen.entry(id).or_default();
         *occurrence += 1;
+        let mut key = [0; 16];
+        key[..8].copy_from_slice(&id.to_le_bytes());
+        key[8..].copy_from_slice(&occurrence.to_le_bytes());
+        keys.push(key);
+    }
+    keys
+}
+
+/// The same for an outline: a line goes by the lines it is indented below and by what
+/// comes before its value. Of several alike, the ones without lines below them go by
+/// their value, so that one more in a list moves none of the others.
+fn outline_keys<'a>(doc: &'a TextDoc, paths: &mut TreePaths<'a>) -> Vec<[u8; 16]> {
+    let depth = |line: &str| (line.len() - line.trim_start_matches(' ').len()) / 2;
+    let name = |line: &'a str| {
+        let end = [": ", " ["].iter().filter_map(|mark| line.find(mark)).min();
+        end.map_or(line.strip_suffix(':').unwrap_or(line), |end| &line[..end])
+    };
+    // The line each one is below, and how many of one name are there.
+    let mut above: Vec<usize> = Vec::new();
+    let mut parents = Vec::with_capacity(doc.len());
+    let mut alike = std::collections::HashMap::<(usize, &str), usize>::new();
+    for i in 0..doc.len() {
+        let line = doc.line(i);
+        above.truncate(depth(line));
+        let parent = above.last().map_or(0, |at| at + 1);
+        parents.push(parent);
+        *alike.entry((parent, name(line.trim_start_matches(' ')))).or_default() += 1;
+        above.push(i);
+    }
+    let mut ids: Vec<u64> = vec![0];
+    // How often a key came, and what the lines below the last one go by.
+    let mut seen = std::collections::HashMap::<u64, (u64, u64)>::new();
+    let mut keys = Vec::with_capacity(doc.len());
+    for (i, &parent) in parents.iter().enumerate() {
+        let line = doc.line(i).trim_start_matches(' ');
+        let holds = parents.get(i + 1).is_some_and(|&next| next == i + 1);
+        // The one reference of a list is known when there are two, too.
+        let list = parent > 0 && {
+            let tag = name(doc.line(parent - 1).trim_start_matches(' '));
+            tag.ends_with('S') && !tag.ends_with("-PROPS") && name(line).ends_with("REF")
+        };
+        let by_value = !holds && (list || alike[&(parent, name(line))] > 1);
+        let (text, part) = if by_value { (line, TreePart::ArrayValue) } else { (name(line), TreePart::Member) };
+        let id = paths.intern(ids[parent], text, part);
+        let (occurrence, last) = seen.entry(id).or_insert((0, id));
+        *occurrence += 1;
+        if *occurrence > 1 {
+            *last = paths.intern(*last, "", TreePart::Raw);
+        }
+        ids.push(*last);
         let mut key = [0; 16];
         key[..8].copy_from_slice(&id.to_le_bytes());
         key[8..].copy_from_slice(&occurrence.to_le_bytes());
@@ -545,6 +607,30 @@ mod tests {
     /// Tree views (ECUC values) pair members by name, never by text: a renamed
     /// container is removed and added as a whole, not one changed line with
     /// the contents of another container shown as equal.
+    #[test]
+    fn outline_rows_match_by_place() {
+        use RowKind::*;
+        let rows = |l: &str, r: &str| {
+            let opts = DiffOptions { outline: true, ..Default::default() };
+            let diff = diff_docs(&crate::text::decode(l.as_bytes()), &crate::text::decode(r.as_bytes()), &opts);
+            diff.rows.iter().map(|r| r.kind).collect::<Vec<_>>()
+        };
+        // The same name with another value or attribute, also when only a comma differs.
+        assert_eq!(rows("A: 1\nB: x\n", "A: 1\nB: x,\n"), [Equal, Changed]);
+        assert_eq!(rows("R [DEST=A]: /a\n", "R [DEST=B]: /a\n"), [Changed]);
+        assert_eq!(rows("A:\n", "A: 1\n"), [Changed]);
+        // Another container is another block, though it holds the same.
+        assert_eq!(rows("C One\n  V: 1\n", "C Two\n  V: 1\n"), [Removed, Removed, Added, Added]);
+        assert_eq!(
+            rows("C One\n  V: 1\nC Two\n  V: 1\n", "C One\n  V: 1\nC Two\n  V: 2\n"),
+            [Equal, Equal, Equal, Changed]
+        );
+        // In a list, one more is one row.
+        assert_eq!(rows("X-REFS\n  X-REF: /a\n", "X-REFS\n  X-REF: /b\n  X-REF: /a\n"), [Equal, Added, Equal]);
+        assert_eq!(rows("L\n  I: 1\n  I: 2\n  I: 3\n", "L\n  I: 1\n  I: 3\n"), [Equal, Equal, Removed, Equal]);
+        // Unnamed containers go by their place.
+        assert_eq!(rows("I\n  V: 1\nI\n  V: 2\n", "I\n  V: 1\nI\n  V: 3\n"), [Equal, Equal, Equal, Changed]);
+    }
     #[test]
     fn keyed_rows_match_members_by_name() {
         let left = decode(

@@ -53,6 +53,8 @@ struct Node {
     preserve_space: bool,
     /// Something in it was left out.
     stripped: bool,
+    /// Its UUID, also when that is left out.
+    uuid: Option<String>,
     namespaces: Arc<BTreeMap<String, Arc<str>>>,
     namespace: Arc<str>,
 }
@@ -62,17 +64,21 @@ enum Item {
     Comment(String),
     Pi(String),
 }
+/// The attributes that name a state of an element rather than say something about it:
+/// its UUID, checksum and timestamp.
+pub(crate) const IDS: [&str; 3] = ["UUID", "S", "T"];
 fn local(tag: &str) -> &str {
     tag.rsplit(':').next().unwrap_or(tag)
 }
-fn is_reference(tag: &str) -> bool {
+pub(crate) fn is_reference(tag: &str) -> bool {
     tag.ends_with("-REF") || tag.ends_with("-TREF") || tag.ends_with("-IREF")
 }
 impl Node {
     /// Drops what is ignored from a finished element.
     fn strip(&mut self, ignore: ArxmlIgnore) {
+        self.uuid = self.attrs.get("UUID").cloned();
         if ignore.uuids {
-            for key in ["UUID", "S", "T"] {
+            for key in IDS {
                 self.attrs.remove(key);
             }
         }
@@ -345,8 +351,8 @@ pub fn is_arxml(text: &str) -> bool {
 pub fn render(text: &str) -> Result<String, String> {
     render_ignoring(text, ArxmlIgnore::default())
 }
-/// The structure without the details that `ignore` leaves out.
-pub fn render_ignoring(text: &str, ignore: ArxmlIgnore) -> Result<String, String> {
+/// The document around its one AUTOSAR element, without what `ignore` leaves out.
+fn parse(text: &str, ignore: ArxmlIgnore) -> Result<Node, String> {
     let mut reader = Reader::from_str(text);
     let mut stack = vec![Node::default()];
     loop {
@@ -401,6 +407,14 @@ pub fn render_ignoring(text: &str, ignore: ArxmlIgnore) -> Result<String, String
         return Err("ARXML: expected one AUTOSAR root element".into());
     }
     drop(roots);
+    Ok(d)
+}
+/// The structure without the details that `ignore` leaves out.
+pub fn render_ignoring(text: &str, ignore: ArxmlIgnore) -> Result<String, String> {
+    let value = document(parse(text, ignore)?, ignore);
+    serde_json::to_string_pretty(&value).map(|s| s + "\n").map_err(|e| e.to_string())
+}
+fn document(d: Node, ignore: ArxmlIgnore) -> Value {
     let mut root = None;
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -431,7 +445,222 @@ pub fn render_ignoring(text: &str, ignore: ArxmlIgnore) -> Result<String, String
     if !after.is_empty() {
         object.insert("@after".into(), Value::Array(after));
     }
-    serde_json::to_string_pretty(&value).map(|s| s + "\n").map_err(|e| e.to_string())
+    value
+}
+
+/// A named element of a package, or a package without its elements and subpackages.
+pub(crate) struct Fragment {
+    /// AUTOSAR path, `/Package/Element`.
+    pub path: String,
+    pub tag: String,
+    /// The structure as compact JSON: equal text is equal content.
+    pub json: String,
+    /// For a package: it holds elements or packages.
+    pub holds: bool,
+    /// For a package: it says more than its name (a category, admin data, a comment).
+    pub extra: bool,
+    /// Also when UUIDs are ignored: they still tell which element this is.
+    pub uuid: Option<String>,
+    /// For an element with a variation point: its label or condition. Variants share
+    /// one name, and are not definitions that contradict each other.
+    pub variant: Option<String>,
+}
+/// One ARXML file taken apart by AUTOSAR path, to be merged with the other files of
+/// a project.
+pub(crate) struct Parts {
+    /// What is left of the file without its packages: schema, admin data.
+    pub header: String,
+    /// The comments outside the packages.
+    pub comments: Vec<String>,
+    pub fragments: Vec<Fragment>,
+}
+/// The lists that hold packages, those of AUTOSAR 3 included.
+const PACKAGE_LISTS: [&str; 3] = ["AR-PACKAGES", "SUB-PACKAGES", "TOP-LEVEL-PACKAGES"];
+pub(crate) const PACKAGE: &str = "AR-PACKAGE";
+/// The comments of a package, in alphabetical order.
+pub(crate) const COMMENTS: &str = "@comments";
+
+impl Node {
+    /// Moves the children that `take` accepts out of the lists named `lists`; a list
+    /// with nothing else in it goes too.
+    fn take_from(&mut self, lists: &[&str], take: impl Fn(&Node) -> bool) -> Vec<Node> {
+        let mut out = Vec::new();
+        self.content.retain_mut(|item| {
+            let Item::Element(list) = item else { return true };
+            if !lists.contains(&list.tag.as_str()) {
+                return true;
+            }
+            for item in std::mem::take(&mut list.content) {
+                match item {
+                    Item::Element(n) if take(&n) => out.push(n),
+                    other => list.content.push(other),
+                }
+            }
+            list.tidy();
+            !list.content.is_empty() || !list.attrs.is_empty()
+        });
+        out
+    }
+    /// Drops the white space around the elements of a list or package.
+    fn tidy(&mut self) {
+        self.content.retain(|c| !matches!(c, Item::Text(t) if t.trim().is_empty()));
+        self.preserve_space = false;
+    }
+    /// Moves the comments between packages and elements into `out`. Which of them
+    /// comes first depends on the file it is in, not on the model.
+    fn take_comments(&mut self, out: &mut BTreeSet<String>) {
+        self.content.retain_mut(|item| match item {
+            Item::Comment(text) => {
+                out.insert(std::mem::take(text));
+                false
+            }
+            Item::Element(list) if list.tag == "ELEMENTS" || PACKAGE_LISTS.contains(&list.tag.as_str()) => {
+                list.take_comments(out);
+                list.tidy();
+                !list.content.is_empty() || !list.attrs.is_empty()
+            }
+            _ => true,
+        });
+    }
+    /// What tells this variant of an element from others with its name.
+    fn variant(&self) -> Option<String> {
+        let point = self.child("VARIATION-POINT")?;
+        [point.child("SHORT-LABEL"), Some(point)].into_iter().flatten().map(Node::words).find(|v| !v.is_empty())
+    }
+    fn child(&self, tag: &str) -> Option<&Node> {
+        self.content.iter().find_map(|c| match c {
+            Item::Element(n) if n.tag == tag => Some(n),
+            _ => None,
+        })
+    }
+    /// All its text, on one line.
+    fn words(&self) -> String {
+        let mut text = String::new();
+        self.all_text(&mut text);
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    /// Takes the packages out of this package (or the root) into `out`.
+    fn split(&mut self, path: &str, ignore: ArxmlIgnore, out: &mut Vec<Fragment>) -> bool {
+        let packages = self.take_from(&PACKAGE_LISTS, |n| n.tag == PACKAGE && n.short_name().is_some());
+        let found = !packages.is_empty();
+        for mut package in packages {
+            let name = package.short_name().expect("only named packages are taken");
+            let path = format!("{path}/{name}");
+            let at = out.len();
+            let mut holds = package.split(&path, ignore, out);
+            for element in package.take_from(&["ELEMENTS"], |n| n.short_name().is_some()) {
+                holds = true;
+                let name = element.short_name().expect("only named elements are taken");
+                out.push(Fragment {
+                    path: format!("{path}/{name}"),
+                    tag: element.tag.clone(),
+                    uuid: element.uuid.clone(),
+                    variant: element.variant(),
+                    json: element.value(ignore).to_string(),
+                    holds: false,
+                    extra: true,
+                });
+            }
+            let mut comments = BTreeSet::new();
+            package.take_comments(&mut comments);
+            package.tidy();
+            let extra = !package.attrs.is_empty() || package.content.len() > 1 || !comments.is_empty();
+            let (tag, uuid) = (package.tag.clone(), package.uuid.clone());
+            let mut value = package.value(ignore);
+            if let (Value::Object(all), false) = (&mut value, comments.is_empty()) {
+                all.insert(COMMENTS.into(), comments.into_iter().collect());
+            }
+            out.insert(at, Fragment { path, tag, json: value.to_string(), holds, extra, uuid, variant: None });
+        }
+        self.tidy();
+        found
+    }
+}
+/// Takes a file apart into its elements, by AUTOSAR path.
+pub(crate) fn parts(text: &str, ignore: ArxmlIgnore) -> Result<Parts, String> {
+    let mut document_node = parse(text, ignore)?;
+    let mut fragments = Vec::new();
+    let mut comments = BTreeSet::new();
+    for item in &mut document_node.content {
+        if let Item::Element(root) = item {
+            root.split("", ignore, &mut fragments);
+            root.take_comments(&mut comments);
+        }
+    }
+    document_node.take_comments(&mut comments);
+    let header = document(document_node, ignore).to_string();
+    Ok(Parts { header, comments: comments.into_iter().collect(), fragments })
+}
+
+/// The line on which an element starts in a file as one of its views shows it: the
+/// source, or a JSON tree. `None` when it is not there.
+pub fn locate(text: &str, path: &str, tag: &str) -> Option<usize> {
+    let wanted: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+    if text.trim_start_matches('\u{feff}').trim_start().starts_with('<') {
+        locate_source(text, &wanted, tag)
+    } else {
+        locate_tree(text, &wanted, tag)
+    }
+}
+fn locate_source(text: &str, wanted: &[&str], tag: &str) -> Option<usize> {
+    let mut reader = Reader::from_str(text);
+    // Open elements: tag, where it starts, and its name once that was read.
+    let mut stack: Vec<(String, usize, Option<String>)> = Vec::new();
+    loop {
+        let at = reader.buffer_position() as usize;
+        match reader.read_event().ok()? {
+            Event::Start(e) => stack.push((local(e.name().as_ref()).to_owned(), at, None)),
+            Event::End(_) => drop(stack.pop()?),
+            Event::Text(t) if stack.last().is_some_and(|(tag, ..)| tag == "SHORT-NAME") => {
+                let named = stack.len().checked_sub(2)?;
+                stack[named].2 = Some(t.xml10_content().trim().to_owned());
+                if stack[named].0 == tag
+                    && stack.iter().filter_map(|(_, _, name)| name.as_deref()).eq(wanted.iter().copied())
+                {
+                    return Some(text[..stack[named].1].matches('\n').count());
+                }
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+fn locate_tree(text: &str, wanted: &[&str], tag: &str) -> Option<usize> {
+    const NAMED: &str = "\"@named\"";
+    let quoted = |name: &str| Value::from(name).to_string();
+    let (wanted, tag): (Vec<_>, _) = (wanted.iter().map(|w| quoted(w)).collect(), quoted(tag));
+    let (name, package) = wanted.split_last()?;
+    let short_name = format!("\"SHORT-NAME\": {name}");
+    let mut stack: Vec<&str> = Vec::new();
+    // The configuration view names modules without their packages.
+    let mut module = None;
+    for (at, line) in text.lines().enumerate() {
+        let line = line.trim();
+        let line = line.strip_suffix(',').unwrap_or(line);
+        let path = |stack: &[&str]| -> Vec<String> {
+            (2..stack.len()).filter(|&i| stack[i - 2] == NAMED).map(|i| stack[i].to_owned()).collect()
+        };
+        if matches!(line, "}" | "]") {
+            stack.pop();
+        } else if let Some(key) = line.strip_suffix(['{', '[']) {
+            let key = key.trim_end();
+            stack.push(key.strip_suffix(':').unwrap_or(key));
+            if key.strip_suffix(':') == Some(name) {
+                match stack.as_slice() {
+                    [.., NAMED, kind, _] if *kind == tag && path(&stack) == wanted => return Some(at),
+                    [_, _] => module = module.or(Some(at)),
+                    _ => {}
+                }
+            }
+        } else if line == short_name
+            // Next to an unnamed element of its kind, it is an entry of a list.
+            && matches!(stack.as_slice(), [.., kind, "\"@content\"", ""] if *kind == tag)
+            && path(&stack) == package
+        {
+            return Some(at);
+        }
+    }
+    module
 }
 #[cfg(test)]
 mod tests {
@@ -598,5 +827,41 @@ mod tests {
         // Several values of one definition go by definition and value.
         let (x, y) = (value("/D/A", "/X"), value("/D/A", "/Y"));
         assert!(same(&values(format!("{x}{y}")), &values(format!("{y}{x}"))));
+    }
+    #[test]
+    fn elements_are_located_in_every_view() {
+        let signal = |n: &str| format!("<I-SIGNAL><SHORT-NAME>{n}</SHORT-NAME>\n<LENGTH>1</LENGTH></I-SIGNAL>\n");
+        let package = |n: &str, inner: &str| {
+            format!("<AR-PACKAGE><SHORT-NAME>{n}</SHORT-NAME><ELEMENTS>\n{inner}</ELEMENTS></AR-PACKAGE>\n")
+        };
+        let other = "<PDU><SHORT-NAME>A</SHORT-NAME></PDU>\n";
+        let text = format!(
+            "<?xml version=\"1.0\"?>\n<AUTOSAR><AR-PACKAGES>\n{}{}</AR-PACKAGES></AUTOSAR>",
+            package("P", &(other.to_owned() + &signal("A"))),
+            package("Q", &(signal("B") + &signal("A")))
+        );
+        let at = |text: &str, path: &str, tag: &str| {
+            locate(text, path, tag).map(|n| text.lines().nth(n).unwrap().trim().to_owned())
+        };
+        assert_eq!(locate(&text, "/P/A", "PDU"), Some(3));
+        assert_eq!(locate(&text, "/P/A", "I-SIGNAL"), Some(4));
+        assert_eq!(locate(&text, "/Q/A", "I-SIGNAL"), Some(10));
+        assert_eq!(locate(&text, "/Q", "AR-PACKAGE"), Some(7));
+        assert_eq!((locate(&text, "/Q/C", "I-SIGNAL"), locate(&text, "", "AUTOSAR")), (None, None));
+        let tree = render(&text).unwrap();
+        assert_eq!(at(&tree, "/Q/A", "I-SIGNAL").as_deref(), Some("\"A\": {"));
+        let (p, q) = (locate(&tree, "/P/A", "I-SIGNAL"), locate(&tree, "/Q/A", "I-SIGNAL"));
+        assert!(p < locate(&tree, "/Q", "AR-PACKAGE") && locate(&tree, "/Q", "AR-PACKAGE") < q);
+        assert_eq!(locate(&tree, "/Q/C", "I-SIGNAL"), None);
+        // With an unnamed sibling, elements are a list, and only the name is left.
+        let tree = render(&text.replace("<I-SIGNAL><SHORT-NAME>B</SHORT-NAME>", "<I-SIGNAL>")).unwrap();
+        assert_eq!(at(&tree, "/Q/A", "I-SIGNAL").as_deref(), Some("\"SHORT-NAME\": \"A\""));
+        assert!(locate(&tree, "/Q/A", "I-SIGNAL") > locate(&tree, "/Q", "AR-PACKAGE"));
+        // The configuration view goes by names alone.
+        assert_eq!(
+            locate("{\n  \"Com\": {\n    \"@def\": \"x\"\n  }\n}\n", "/Cfg/Com", "ECUC-MODULE-CONFIGURATION-VALUES"),
+            Some(1)
+        );
+        assert_eq!(locate("<AUTOSAR><broken", "/P/A", "I-SIGNAL"), None);
     }
 }
