@@ -61,6 +61,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub use arxml::ArxmlIgnore;
+pub use arxml::locate as locate_arxml;
 pub use image_diff::{ImageDiff, ImageSide, image_diff};
 
 use crate::text;

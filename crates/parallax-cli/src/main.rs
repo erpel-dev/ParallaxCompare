@@ -68,6 +68,11 @@ struct Cli {
     ])]
     arxml_project: bool,
 
+    /// Also write the result of --arxml-project to a file: a table to read (.html) or
+    /// for a spreadsheet (.csv)
+    #[arg(long, value_name = "FILE", requires = "arxml_project")]
+    report: Option<String>,
+
     /// Compare a Git revision on the left against its merge-base with the right revision
     #[arg(long)]
     merge_base: bool,
@@ -361,9 +366,21 @@ fn compare_arxml_projects(cli: &Cli, left: &Source, right: &Source, paint: &Pain
     if !cli.exclude.is_empty() {
         opts.excludes = cli.exclude.clone();
     }
+    let report = match &cli.report {
+        Some(path) => match arxml_project::report::Format::of(path) {
+            Some(format) => Some((path, format)),
+            None => anyhow::bail!("a report is a .html or a .csv file, not {path}"),
+        },
+        None => None,
+    };
     let p = arxml_project::compare(left, right, &opts, cli.all, &Control::default())?;
     if p.files.iter().all(Vec::is_empty) && p.problems.is_empty() {
         anyhow::bail!("there are no .arxml files to compare");
+    }
+    if let Some((path, format)) = report {
+        let sides = [left.info.display.as_str(), right.info.display.as_str()];
+        let text = arxml_project::report::write(&p, sides, &opts.arxml.describe(), format);
+        std::fs::write(path, text).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
     }
     // A single file given as a side has no name below it.
     let name = |side: usize, file: u32| match p.files[side][file as usize].as_str() {
@@ -378,7 +395,8 @@ fn compare_arxml_projects(cli: &Cli, left: &Source, right: &Source, paint: &Pain
             serde_json::json!({
                 "status": e.status, "type": e.tag, "leftPath": e.paths[0], "rightPath": e.paths[1],
                 "leftFiles": names(0, &e.files[0]), "rightFiles": names(1, &e.files[1]),
-                "movedFile": e.moved_file, "movedPackage": e.moved_package,
+                "movedFile": e.moved_file, "movedPackage": e.moved_package, "renamed": e.renamed,
+                "variant": e.variant, "differences": e.brief,
                 "left": e.structure(0), "right": e.structure(1),
             })
         };
@@ -389,6 +407,7 @@ fn compare_arxml_projects(cli: &Cli, left: &Source, right: &Source, paint: &Pain
             "leftFiles": names(0, &(0..p.files[0].len() as u32).collect::<Vec<_>>()),
             "rightFiles": names(1, &(0..p.files[1].len() as u32).collect::<Vec<_>>()),
             "renamedFiles": p.renamed.iter().map(|&(l, r)| [name(0, l), name(1, r)]).collect::<Vec<_>>(),
+            "packageMoves": p.package_moves,
             "elements": p.elements.iter().map(element).collect::<Vec<_>>(),
             "conflicts": p.conflicts.iter().map(|c| serde_json::json!({
                 "side": side_name(c.side), "path": c.path, "type": c.tag, "files": names(c.side, &c.files),
@@ -408,12 +427,24 @@ fn compare_arxml_projects(cli: &Cli, left: &Source, right: &Source, paint: &Pain
             writeln!(out, "Renamed file: {} → {}", visible(&name(0, l)), visible(&name(1, r)))?;
         }
         writeln!(out)?;
-        for e in &p.elements {
+        // Elements that did nothing but go with their package are one line.
+        let grouped = |e: &Element| {
+            let moved = &p.package_moves[e.package_move? as usize];
+            (!cli.all && !e.moved_file && moved.elements > 1).then_some(moved)
+        };
+        for (i, m) in p.package_moves.iter().enumerate() {
+            let n = p.elements.iter().filter(|e| e.package_move == Some(i as u32) && grouped(e).is_some()).count();
+            if n > 0 {
+                let line = format!("  ⇄ {} → {}  {}", visible(&m.from), visible(&m.to), plural(n, "element"));
+                writeln!(out, "{}", paint.wrap("34", &line))?;
+            }
+        }
+        for e in p.elements.iter().filter(|e| grouped(e).is_none()) {
             print_element(&mut out, e, &names, cli, paint)?;
         }
         for c in &p.conflicts {
             let line = format!(
-                "  ! {}  {}  is defined differently on the {}: {}",
+                "  ! {}  {}  has contradicting definitions on the {}: {}",
                 visible(&c.path),
                 c.tag,
                 side_name(c.side),
@@ -428,14 +459,22 @@ fn compare_arxml_projects(cli: &Cli, left: &Source, right: &Source, paint: &Pain
         let s = &p.summary;
         writeln!(
             out,
-            "\n{} same, {} changed, {} moved, {} with only references following a move, {} left only, {} right only",
+            "\n{} same, {} changed, {} moved, {} renamed, {} with only references following a move, {} left only, {} right only",
             s.same,
             paint.wrap("31", &s.changed.to_string()),
             paint.wrap("34", &s.moved.to_string()),
+            paint.wrap("34", &s.renamed.to_string()),
             paint.wrap("33", &s.references.to_string()),
             paint.wrap("35", &s.left_only.to_string()),
             paint.wrap("36", &s.right_only.to_string()),
         )?;
+        if s.only_ids > 0 {
+            writeln!(
+                out,
+                "{} of the changed differ only in UUIDs, timestamps or checksums (--arxml-ignore uuids leaves them out).",
+                s.only_ids
+            )?;
+        }
         if p.same_model() && !p.elements.is_empty() && p.problems.is_empty() && s.moved > 0 {
             writeln!(out, "Both sides describe the same model, in other files.")?;
         }
@@ -459,7 +498,7 @@ fn print_element(
     let (color, glyph) = match e.status {
         Same => ("0", '='),
         Changed => ("31", '≠'),
-        Moved => ("34", '⇄'),
+        Moved | Renamed => ("34", '⇄'),
         References => ("33", '≈'),
         LeftOnly => ("35", '←'),
         RightOnly => ("36", '→'),
@@ -467,6 +506,9 @@ fn print_element(
     let path = if e.path().is_empty() { "(outside the packages)" } else { e.path() };
     let files = [names(0, &e.files[0]).join(", "), names(1, &e.files[1]).join(", ")];
     let mut line = format!("  {glyph} {path}  {}", e.tag);
+    if let Some(variant) = &e.variant {
+        line += &format!("  (variant {variant})");
+    }
     if !e.path().is_empty() {
         let place = match e.status {
             LeftOnly => files[0].clone(),
@@ -475,8 +517,8 @@ fn print_element(
         };
         line += &format!("  [{place}]");
     }
-    if let (true, Some(from)) = (e.moved_package, &e.paths[0]) {
-        line += &format!("  moved from {from}");
+    if let (true, Some(from)) = (e.moved_package || e.renamed, &e.paths[0]) {
+        line += &format!("  {} from {from}", if e.renamed { "renamed" } else { "moved" });
     }
     if e.status == References {
         line += "  (only references that follow a move)";
@@ -487,7 +529,7 @@ fn print_element(
         && let (Some(l), Some(r)) = (e.text(0), e.text(1))
     {
         let (l, r) = (text::decode(l.as_bytes()), text::decode(r.as_bytes()));
-        let diff = textdiff::diff_docs(&l, &r, &DiffOptions { keyed: true, ..Default::default() });
+        let diff = textdiff::diff_docs(&l, &r, &DiffOptions { outline: true, ..Default::default() });
         let mut hunks = Vec::new();
         print_hunks(&mut hunks, &l, &r, &diff, cli.context, paint)?;
         for line in String::from_utf8_lossy(&hunks).lines() {
@@ -696,6 +738,7 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
         ignore_case: cli.ignore_case,
         histogram: cli.histogram,
         keyed: convert::keyed_view(view),
+        outline: false,
     };
     let diff = textdiff::diff_docs(&a, &b, &opts);
     // With --strict-eol, as in a folder comparison, other line endings in the file's

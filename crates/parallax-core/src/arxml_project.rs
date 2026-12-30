@@ -6,8 +6,11 @@
 //! the files of each side are taken apart into elements by AUTOSAR path, the parts of
 //! split elements are put together, and the elements are matched by path and type,
 //! whatever file they are in. An element in another package is found by its type, its
-//! name and what it holds, and references that follow it there are not changes of
-//! their own.
+//! name and what it holds, one with another name by its UUID or its content, and
+//! references that follow it there are not changes of their own.
+
+mod detail;
+pub mod report;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -19,7 +22,7 @@ use serde_json::{Map, Value};
 
 use crate::compare::{CompareOptions, Control, Filter};
 use crate::convert::ArxmlIgnore;
-use crate::convert::arxml::{self, PACKAGE, Parts};
+use crate::convert::arxml::{self, COMMENTS, IDS, PACKAGE, Parts};
 use crate::source::Source;
 use crate::text;
 use crate::vfs::{EntryKind, join};
@@ -33,7 +36,9 @@ pub enum Status {
     Changed,
     /// Equal content in another file or package.
     Moved,
-    /// Only references differ, and they follow elements that moved to another package.
+    /// Equal content under another name.
+    Renamed,
+    /// Only references differ, and they follow elements that moved or were renamed.
     References,
     LeftOnly,
     RightOnly,
@@ -54,6 +59,16 @@ pub struct Element {
     /// It is in other files than on the left, apart from files that were renamed.
     pub moved_file: bool,
     pub moved_package: bool,
+    pub renamed: bool,
+    /// Tells it from other variants with its path: the label or condition of its
+    /// variation point. Only given when there are several.
+    pub variant: Option<String>,
+    /// What differs, in a few words: `LENGTH 3 → 7`. For a changed element.
+    pub brief: Option<String>,
+    /// It differs only in UUIDs, timestamps and checksums.
+    pub only_ids: bool,
+    /// The package it moved with, as a place in [`Project::package_moves`].
+    pub package_move: Option<u32>,
     #[serde(skip)]
     json: [Option<String>; 2],
 }
@@ -64,13 +79,15 @@ impl Element {
         self.paths[1].as_deref().or(self.paths[0].as_deref()).unwrap_or_default()
     }
 
-    /// Its structure on one side, as in the AUTOSAR structure view of a file. Not kept
-    /// for an element that is the same on both sides.
+    /// What it says on one side, as an outline to read ([`DiffOptions::outline`]).
+    ///
+    /// [`DiffOptions::outline`]: crate::textdiff::DiffOptions::outline
     pub fn text(&self, side: usize) -> Option<String> {
-        serde_json::to_string_pretty(&self.structure(side)?).ok().map(|s| s + "\n")
+        Some(detail::outline(&self.structure(side)?))
     }
 
-    /// The same as a value.
+    /// Its structure on one side, as in the AUTOSAR structure view of a file. Not kept
+    /// for an element that is the same on both sides.
     pub fn structure(&self, side: usize) -> Option<Value> {
         parse(self.json[side].as_deref()?)
     }
@@ -85,7 +102,18 @@ pub struct Problem {
     pub message: String,
 }
 
-/// An element that several files of one side define in ways that contradict each other.
+/// A package whose elements are in another package on the right.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PackageMove {
+    pub from: String,
+    pub to: String,
+    /// The elements in it that are equal but for the package they are in.
+    pub elements: u64,
+    /// All of it went there: what refers to the old package now refers to the new one.
+    pub whole: bool,
+}
+
+/// An element that one side defines more than once, in ways that contradict each other.
 #[derive(Debug, Clone, Serialize)]
 pub struct Conflict {
     pub side: usize,
@@ -102,9 +130,12 @@ pub struct Summary {
     pub same: u64,
     pub changed: u64,
     pub moved: u64,
+    pub renamed: u64,
     pub references: u64,
     pub left_only: u64,
     pub right_only: u64,
+    /// Of the changed ones, those that differ only in UUIDs, timestamps and checksums.
+    pub only_ids: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +145,7 @@ pub struct Project {
     pub files: [Vec<String>; 2],
     /// Files that go by another name on the right, as places in `files`.
     pub renamed: Vec<(u32, u32)>,
+    pub package_moves: Vec<PackageMove>,
     pub summary: Summary,
     /// By path.
     pub elements: Vec<Element>,
@@ -168,14 +200,18 @@ pub fn compare(left: &Source, right: &Source, opts: &CompareOptions, all: bool, 
                 Err(message) => problems.push(Problem { side, path, message }),
             }
         }
-        let model = merge_files(files, parts);
-        conflicts.extend(model.elements.iter().filter(|(_, d)| d.conflict).map(|((path, tag), d)| Conflict {
+        models.push(Pieces::new(files, parts));
+    }
+    // Where one side has variants of an element, the other side's belong to one each.
+    let variants: HashSet<(String, String)> = models.iter().flat_map(Pieces::variants).collect();
+    let mut models: Vec<Model> = models.into_iter().map(|m| m.merge(&variants)).collect();
+    for (side, model) in models.iter().enumerate() {
+        conflicts.extend(model.elements.iter().filter(|(_, d)| d.conflict).map(|(key, d)| Conflict {
             side,
-            path: path.clone(),
-            tag: tag.clone(),
+            path: key.path.clone(),
+            tag: key.tag.clone(),
             files: d.files.clone(),
         }));
-        models.push(model);
     }
     if control.cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
@@ -253,8 +289,20 @@ fn read(source: &Source, rel: &str, ignore: ArxmlIgnore) -> std::result::Result<
     arxml::parts(&text::decode(&data).text, ignore)
 }
 
-/// AUTOSAR path and XML element: two elements of one path but other types are two.
-type Key = (String, String);
+/// Two elements of one path but other types are two, and so are variants of one that
+/// have other variation points. The variant is empty where there is only one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Key {
+    path: String,
+    tag: String,
+    variant: String,
+}
+
+impl Key {
+    fn is_package(&self) -> bool {
+        self.tag == PACKAGE
+    }
+}
 
 #[derive(Default)]
 struct Definition {
@@ -262,6 +310,11 @@ struct Definition {
     files: Vec<u32>,
     holds: bool,
     extra: bool,
+    uuid: Option<String>,
+    /// Put together from parts, whose comments have no order among them.
+    merged: bool,
+    /// The parts of a package go by UUIDs, timestamps or checksums of their own.
+    loose_ids: bool,
     /// Its parts contradict each other; `json` lists them all.
     conflict: bool,
 }
@@ -277,58 +330,157 @@ impl Definition {
 /// An element of one side, until it is matched.
 type Slot = Option<(Key, Definition)>;
 
+/// What the files of one side say, by path and type; each part with its variant.
+struct Pieces {
+    files: Vec<String>,
+    headers: BTreeSet<String>,
+    comments: BTreeSet<String>,
+    parts: BTreeMap<(String, String), Vec<Piece>>,
+}
+
+struct Piece {
+    file: u32,
+    json: String,
+    holds: bool,
+    extra: bool,
+    uuid: Option<String>,
+    variant: Option<String>,
+}
+
 struct Model {
     files: Vec<String>,
     headers: BTreeSet<String>,
+    comments: BTreeSet<String>,
     elements: BTreeMap<Key, Definition>,
 }
 
-fn merge_files(files: Vec<String>, parts: Vec<Parts>) -> Model {
-    let mut headers = BTreeSet::new();
-    let mut pieces: BTreeMap<Key, (Vec<String>, Definition)> = BTreeMap::new();
-    for (file, parts) in parts.into_iter().enumerate() {
-        headers.insert(parts.header);
-        for f in parts.fragments {
-            let (jsons, definition) = pieces.entry((f.path, f.tag)).or_default();
-            jsons.push(f.json);
-            definition.holds |= f.holds;
-            definition.extra |= f.extra;
-            if definition.files.last() != Some(&(file as u32)) {
-                definition.files.push(file as u32);
+impl Pieces {
+    fn new(files: Vec<String>, read: Vec<Parts>) -> Self {
+        let (mut headers, mut comments) = (BTreeSet::new(), BTreeSet::new());
+        let mut parts: BTreeMap<_, Vec<Piece>> = BTreeMap::new();
+        for (file, read) in read.into_iter().enumerate() {
+            headers.insert(read.header);
+            comments.extend(read.comments);
+            for f in read.fragments {
+                parts.entry((f.path, f.tag)).or_default().push(Piece {
+                    file: file as u32,
+                    json: f.json,
+                    holds: f.holds,
+                    extra: f.extra,
+                    uuid: f.uuid,
+                    variant: f.variant,
+                });
             }
         }
+        Pieces { files, headers, comments, parts }
     }
-    let elements = pieces
-        .into_par_iter()
-        .map(|(key, (jsons, mut definition))| {
-            (definition.json, definition.conflict) = merge_pieces(&key.1, jsons);
-            (key, definition)
+
+    /// The elements that are defined for more than one variation point.
+    fn variants(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.parts.iter().filter_map(|(key, pieces)| {
+            let mut points = pieces.iter().filter_map(|p| p.variant.as_ref());
+            let first = points.next()?;
+            points.any(|v| v != first).then(|| key.clone())
         })
-        .collect();
-    Model { files, headers, elements }
+    }
+
+    fn merge(self, variants: &HashSet<(String, String)>) -> Model {
+        let elements = self
+            .parts
+            .into_par_iter()
+            .flat_map_iter(|(at, pieces)| {
+                let several = variants.contains(&at);
+                let (path, tag) = at;
+                let mut split: BTreeMap<String, Vec<Piece>> = BTreeMap::new();
+                for piece in pieces {
+                    let variant = piece.variant.as_ref().filter(|_| several).cloned().unwrap_or_default();
+                    split.entry(variant).or_default().push(piece);
+                }
+                split.into_iter().map(move |(variant, pieces)| {
+                    let definition = Definition::of(&tag, pieces);
+                    (Key { path: path.clone(), tag: tag.clone(), variant }, definition)
+                })
+            })
+            .collect();
+        Model { files: self.files, headers: self.headers, comments: self.comments, elements }
+    }
 }
 
-/// Puts the parts of one element together, and whether they contradict each other.
-fn merge_pieces(tag: &str, mut jsons: Vec<String>) -> (String, bool) {
-    // By content, so that the result does not depend on the names of the files.
-    jsons.sort();
-    jsons.dedup();
-    if jsons.len() == 1 {
-        return (jsons.pop().expect("one part"), false);
+impl Definition {
+    fn of(tag: &str, pieces: Vec<Piece>) -> Self {
+        let mut out = Definition::default();
+        let mut uuids = BTreeSet::new();
+        let mut jsons = Vec::with_capacity(pieces.len());
+        for p in pieces {
+            jsons.push(p.json);
+            uuids.extend(p.uuid);
+            out.holds |= p.holds;
+            out.extra |= p.extra;
+            if out.files.last() != Some(&p.file) {
+                out.files.push(p.file);
+            }
+        }
+        if uuids.len() == 1 {
+            out.uuid = uuids.pop_first();
+        }
+        out.merge(tag, jsons);
+        out
     }
-    let mut merged: Vec<Value> = Vec::new();
-    for json in &jsons {
-        let Some(value) = parse(json) else { return (jsons.concat(), true) };
-        match merged.iter_mut().find_map(|m| merge(tag, m, &value).map(|new| (m, new))) {
-            Some((slot, new)) => *slot = new,
-            None => merged.push(value),
+
+    /// Puts the parts of one element together, or notes that they contradict each other.
+    fn merge(&mut self, tag: &str, mut jsons: Vec<String>) {
+        // By content, so that the result does not depend on the names of the files.
+        jsons.sort();
+        jsons.dedup();
+        if jsons.len() == 1 {
+            self.json = jsons.pop().expect("one part");
+            return;
+        }
+        self.merged = true;
+        let mut parts = Vec::with_capacity(jsons.len());
+        for json in &jsons {
+            let Some(value) = parse(json) else {
+                (self.json, self.conflict) = (jsons.concat(), true);
+                return;
+            };
+            parts.push(value);
+        }
+        // Tools give a package a new UUID in every file they write it to. None of them
+        // is the one of the package then.
+        let differ = |id: &&str| {
+            let mut ids = parts.iter().filter_map(|p| p.get("@attributes")?.get(id));
+            let first = ids.next();
+            ids.any(|other| Some(other) != first)
+        };
+        if tag == PACKAGE && IDS.iter().any(differ) {
+            self.loose_ids = true;
+            parts.iter_mut().for_each(drop_ids);
+        }
+        let mut merged: Vec<Value> = Vec::new();
+        for value in parts {
+            match merged.iter_mut().find_map(|m| merge(tag, m, &value).map(|new| (m, new))) {
+                Some((slot, new)) => *slot = new,
+                None => merged.push(value),
+            }
+        }
+        if merged.len() == 1 {
+            self.json = merged.pop().expect("one part").to_string();
+            return;
+        }
+        let all = Map::from_iter([("@definitions".to_owned(), Value::Array(merged))]);
+        (self.json, self.conflict) = (Value::Object(all).to_string(), true);
+    }
+}
+
+/// Takes the UUID, timestamp and checksum off an element, not off what is in it.
+fn drop_ids(value: &mut Value) {
+    let Some(map) = value.as_object_mut() else { return };
+    if let Some(Value::Object(attributes)) = map.get_mut("@attributes") {
+        attributes.retain(|key, _| !IDS.contains(&key.as_str()));
+        if attributes.is_empty() {
+            map.remove("@attributes");
         }
     }
-    if merged.len() == 1 {
-        return (merged.pop().expect("one part").to_string(), false);
-    }
-    let all = Map::from_iter([("@definitions".to_owned(), Value::Array(merged))]);
-    (Value::Object(all).to_string(), true)
 }
 
 /// Structures nest up to three levels per XML element, more than serde_json's limit;
@@ -376,6 +528,10 @@ fn merge(tag: &str, a: &Value, b: &Value) -> Option<Value> {
                 Some(Value::Object(out))
             })?,
             ("@content", Value::Array(m), Value::Array(t)) => merge_content(tag, m, t)?,
+            (COMMENTS, Value::Array(m), Value::Array(t)) => {
+                let all: BTreeSet<_> = m.iter().chain(t).filter_map(Value::as_str).collect();
+                all.into_iter().collect()
+            }
             _ => return None,
         };
         out.insert(part.clone(), merged);
@@ -468,29 +624,43 @@ fn name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
+/// Takes the elements at the places in `matched` out of both lists, as pairs.
+fn pair(matched: Vec<(usize, usize)>, left: &mut Vec<Slot>, right: &mut Vec<Slot>, pairs: &mut Vec<(Slot, Slot)>) {
+    pairs.extend(matched.into_iter().map(|(l, r)| (left[l].take(), right[r].take())));
+    left.retain(Option::is_some);
+    right.retain(Option::is_some);
+}
+
 fn match_models(left: Model, right: Model, all: bool) -> Project {
     let mut summary = Summary { elements: [count(&left), count(&right)], ..Default::default() };
+    let packages: HashSet<String> =
+        right.elements.keys().filter(|key| key.is_package()).map(|key| key.path.clone()).collect();
     let mut pairs: Vec<(Slot, Slot)> = Vec::new();
     let mut only_left = Vec::new();
     let mut theirs = right.elements;
     for (key, definition) in left.elements {
         match theirs.remove_entry(&key) {
             Some(other) => pairs.push((Some((key, definition)), Some(other))),
-            None if definition.listed() => only_left.push(Some((key, definition))),
-            None => {}
+            None => only_left.push(Some((key, definition))),
         }
     }
-    let mut only_right: Vec<_> = theirs.into_iter().filter(|(_, d)| d.listed()).map(Some).collect();
-    for (l, r) in find_moves(&only_left, &only_right) {
-        pairs.push((only_left[l].take(), only_right[r].take()));
-    }
-    let moves: HashMap<String, String> = pairs
+    let mut only_right: Vec<Slot> = theirs.into_iter().map(Some).collect();
+    pair(find_moves(&only_left, &only_right, false), &mut only_left, &mut only_right, &mut pairs);
+    let mut package_moves = find_package_moves(&pairs, &packages);
+    let whole: HashMap<String, String> =
+        package_moves.iter().filter(|m| m.whole).map(|m| (m.from.clone(), m.to.clone())).collect();
+    // What a package says of its own goes with it.
+    pair(carried_packages(&only_left, &only_right, &whole), &mut only_left, &mut only_right, &mut pairs);
+    pair(find_moves(&only_left, &only_right, true), &mut only_left, &mut only_right, &mut pairs);
+    pair(find_renames(&only_left, &only_right, &whole), &mut only_left, &mut only_right, &mut pairs);
+    let mut moves: HashMap<String, String> = pairs
         .iter()
         .filter_map(|(l, r)| {
             let ((l, _), (r, _)) = (l.as_ref()?, r.as_ref()?);
-            (l.0 != r.0 && l.1 != PACKAGE).then(|| (l.0.clone(), r.0.clone()))
+            (l.path != r.path && !l.is_package()).then(|| (l.path.clone(), r.path.clone()))
         })
         .collect();
+    moves.extend(whole);
     let renamed = renamed_files(&left.files, &right.files, &pairs);
     let now: HashMap<u32, u32> = renamed.iter().copied().collect();
     // Where each left file is on the right, by name or as the renamed file.
@@ -501,58 +671,17 @@ fn match_models(left: Model, right: Model, all: bool) -> Project {
         .enumerate()
         .map(|(i, f)| now.get(&(i as u32)).copied().or_else(|| places.get(f.as_str()).copied()))
         .collect();
-    pairs.extend(only_left.into_iter().flatten().map(|l| (Some(l), None)));
-    pairs.extend(only_right.into_iter().flatten().map(|r| (None, Some(r))));
+    let listed = |slot: &Slot| slot.as_ref().is_some_and(|(_, definition)| definition.listed());
+    pairs.extend(only_left.into_iter().filter(listed).map(|l| (l, None)));
+    pairs.extend(only_right.into_iter().filter(listed).map(|r| (None, r)));
 
-    let mut elements: Vec<Element> = pairs
-        .into_par_iter()
-        .map(|(l, r)| {
-            let mut e = Element {
-                status: Status::Same,
-                tag: String::new(),
-                paths: [None, None],
-                files: [Vec::new(), Vec::new()],
-                moved_file: false,
-                moved_package: false,
-                json: [None, None],
-            };
-            match (&l, &r) {
-                (Some((lk, ld)), Some((rk, rd))) => {
-                    e.moved_package = lk.0 != rk.0;
-                    // Which files a package is spread over goes with its elements.
-                    e.moved_file = lk.1 != PACKAGE && {
-                        let was: BTreeSet<_> = ld.files.iter().map(|&f| on_right[f as usize]).collect();
-                        was != rd.files.iter().map(|&f| Some(f)).collect()
-                    };
-                    let moved = e.moved_file || e.moved_package;
-                    e.status = if ld.json != rd.json && !follows(&ld.json, &rd.json, &moves) {
-                        Status::Changed
-                    } else if moved {
-                        Status::Moved
-                    } else if ld.json != rd.json {
-                        Status::References
-                    } else {
-                        Status::Same
-                    };
-                }
-                (Some(_), None) => e.status = Status::LeftOnly,
-                _ => e.status = Status::RightOnly,
-            }
-            for (side, found) in [l, r].into_iter().enumerate() {
-                if let Some(((path, tag), definition)) = found {
-                    e.paths[side] = Some(path);
-                    e.files[side] = definition.files;
-                    e.json[side] = (e.status != Status::Same).then_some(definition.json);
-                    e.tag = tag;
-                }
-            }
-            e
-        })
-        .collect();
-    if left.headers != right.headers {
-        elements.push(headers(&left.headers, &right.headers, [left.files.len(), right.files.len()]));
-    }
-    for e in &elements {
+    let mut elements: Vec<Element> = pairs.into_par_iter().map(|(l, r)| compared(l, r, &moves, &on_right)).collect();
+    elements.extend(outside(
+        [&left.headers, &right.headers],
+        [&left.comments, &right.comments],
+        [left.files.len(), right.files.len()],
+    ));
+    for e in &mut elements {
         // Packages without a word of their own are not elements to count.
         if e.tag == PACKAGE && e.status == Status::Same {
             continue;
@@ -561,16 +690,28 @@ fn match_models(left: Model, right: Model, all: bool) -> Project {
             Status::Same => &mut summary.same,
             Status::Changed => &mut summary.changed,
             Status::Moved => &mut summary.moved,
+            Status::Renamed => &mut summary.renamed,
             Status::References => &mut summary.references,
             Status::LeftOnly => &mut summary.left_only,
             Status::RightOnly => &mut summary.right_only,
         } += 1;
+        summary.only_ids += u64::from(e.only_ids);
+        if let (Status::Moved, true, [Some(l), Some(r)]) = (e.status, e.moved_package && e.tag != PACKAGE, &e.paths) {
+            let (from, to) = package_move(l, r, &packages);
+            let at = package_moves.iter().position(|m| m.from == from && m.to == to);
+            if let Some(at) = at {
+                package_moves[at].elements += 1;
+                e.package_move = Some(at as u32);
+            }
+        }
     }
     elements.retain(|e| e.status != Status::Same || (all && e.tag != PACKAGE));
-    elements.sort_by(|a, b| (a.path(), &a.tag, &a.paths[0]).cmp(&(b.path(), &b.tag, &b.paths[0])));
+    let order = |e: &'_ Element| (e.path().to_owned(), e.tag.clone(), e.variant.clone(), e.paths[0].clone());
+    elements.sort_by_cached_key(order);
     Project {
         files: [left.files, right.files],
         renamed,
+        package_moves,
         summary,
         elements,
         problems: Vec::new(),
@@ -578,31 +719,178 @@ fn match_models(left: Model, right: Model, all: bool) -> Project {
     }
 }
 
+/// An element of either side or both, and what became of it. `on_right` says where each
+/// file of the left is on the right.
+fn compared(l: Slot, r: Slot, moves: &HashMap<String, String>, on_right: &[Option<u32>]) -> Element {
+    let mut e = Element {
+        status: Status::Same,
+        tag: String::new(),
+        paths: [None, None],
+        files: [Vec::new(), Vec::new()],
+        moved_file: false,
+        moved_package: false,
+        renamed: false,
+        variant: None,
+        brief: None,
+        only_ids: false,
+        package_move: None,
+        json: [None, None],
+    };
+    let loose = [&l, &r].into_iter().flatten().any(|(_, d)| d.loose_ids);
+    match (&l, &r) {
+        (Some(l), Some(r)) => {
+            let ((lk, ld), (rk, rd)) = (l, r);
+            // A package with another name is a package that moved.
+            e.renamed = !lk.is_package() && name(&lk.path) != name(&rk.path);
+            e.moved_package = if e.renamed { package(&lk.path) != package(&rk.path) } else { lk.path != rk.path };
+            // Which files a package is spread over goes with its elements.
+            e.moved_file = !lk.is_package() && {
+                let was: BTreeSet<_> = ld.files.iter().map(|&f| on_right[f as usize]).collect();
+                was != rd.files.iter().map(|&f| Some(f)).collect()
+            };
+            e.status = match compare_content(l, r, moves) {
+                Content::Changed(brief, only_ids) => {
+                    (e.brief, e.only_ids) = (Some(brief), only_ids);
+                    Status::Changed
+                }
+                _ if e.renamed => Status::Renamed,
+                _ if e.moved_file || e.moved_package => Status::Moved,
+                Content::References => Status::References,
+                Content::Same => Status::Same,
+            };
+        }
+        (Some(_), None) => e.status = Status::LeftOnly,
+        _ => e.status = Status::RightOnly,
+    }
+    for (side, found) in [l, r].into_iter().enumerate() {
+        let Some((key, definition)) = found else { continue };
+        e.paths[side] = Some(key.path);
+        e.files[side] = definition.files;
+        e.json[side] = (e.status != Status::Same).then_some(definition.json);
+        e.tag = key.tag;
+        if !key.variant.is_empty() {
+            e.variant = Some(key.variant);
+        }
+        if let (true, Some(mut value)) = (loose, e.structure(side)) {
+            drop_ids(&mut value);
+            e.json[side] = Some(value.to_string());
+        }
+    }
+    e
+}
+
+enum Content {
+    Same,
+    /// Only references differ, and they follow what moved.
+    References,
+    /// In a few words, and whether only UUIDs, timestamps and checksums differ.
+    Changed(String, bool),
+}
+
+/// Compares what two elements say, apart from their own names.
+fn compare_content(
+    (lk, ld): &(Key, Definition),
+    (rk, rd): &(Key, Definition),
+    moves: &HashMap<String, String>,
+) -> Content {
+    if ld.json == rd.json {
+        return Content::Same;
+    }
+    let (Some(mut l), Some(mut r)) = (parse(&ld.json), parse(&rd.json)) else {
+        return Content::Changed(String::new(), false);
+    };
+    if ld.loose_ids || rd.loose_ids {
+        drop_ids(&mut l);
+        drop_ids(&mut r);
+    }
+    if ld.merged || rd.merged {
+        settle(&mut l);
+        settle(&mut r);
+    }
+    let (was, is) = (name(&lk.path), name(&rk.path));
+    if was != is {
+        let items = l.get_mut("@content").and_then(Value::as_array_mut).into_iter().flatten();
+        for own in items.filter_map(|item| item.get_mut("SHORT-NAME")).take(1) {
+            if own.as_str().is_some_and(|n| n.trim() == was) {
+                *own = is.into();
+            }
+        }
+    }
+    if l == r {
+        return Content::Same;
+    }
+    if !moves.is_empty() {
+        follow(&mut l, false, moves);
+        if l == r {
+            return Content::References;
+        }
+    }
+    let (brief, only_ids) = detail::brief(&l, &r);
+    Content::Changed(brief, only_ids)
+}
+
+/// Puts unnamed content in an order that does not depend on the files it came from:
+/// kind by kind, and comments last. Where one kind stands among others is up to the
+/// schema; entries of one kind keep their order.
+fn settle(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            items.iter_mut().for_each(settle);
+            let is = |item: &Value, key: &str| item.as_object().is_some_and(|o| o.contains_key(key));
+            if items.iter().any(|item| is(item, "@text")) {
+                return;
+            }
+            let (comments, mut rest): (Vec<_>, Vec<_>) =
+                std::mem::take(items).into_iter().partition(|item| is(item, "@comment"));
+            rest.sort_by(|a, b| kind(a).cmp(&kind(b)));
+            let sorted: BTreeMap<String, Value> = comments.into_iter().map(|c| (c.to_string(), c)).collect();
+            items.extend(rest.into_iter().chain(sorted.into_values()));
+        }
+        Value::Object(map) => map.values_mut().for_each(settle),
+        _ => {}
+    }
+}
+
 fn count(model: &Model) -> u64 {
-    model.elements.keys().filter(|(_, tag)| tag != PACKAGE).count() as u64
+    model.elements.keys().filter(|key| !key.is_package()).count() as u64
 }
 
 /// What the files say outside their packages, compared as a set: how often a schema
 /// or a comment is repeated depends only on the number of files.
-fn headers(left: &BTreeSet<String>, right: &BTreeSet<String>, files: [usize; 2]) -> Element {
-    let list = |headers: &BTreeSet<String>| {
-        (!headers.is_empty()).then(|| Value::Array(headers.iter().filter_map(|h| parse(h)).collect()).to_string())
-    };
-    let json = [list(left), list(right)];
-    let present = |side: usize| json[side].is_some();
-    Element {
-        status: match (present(0), present(1)) {
-            (true, true) => Status::Changed,
-            (true, false) => Status::LeftOnly,
-            _ => Status::RightOnly,
-        },
+fn outside(headers: [&BTreeSet<String>; 2], comments: [&BTreeSet<String>; 2], files: [usize; 2]) -> Option<Element> {
+    if headers[0] == headers[1] && comments[0] == comments[1] {
+        return None;
+    }
+    let values = [0, 1].map(|side| {
+        let mut all: Vec<Value> = headers[side].iter().filter_map(|h| parse(h)).collect();
+        if !comments[side].is_empty() {
+            all.push(Value::Object(Map::from_iter([(COMMENTS.to_owned(), comments[side].iter().cloned().collect())])));
+        }
+        (!headers[side].is_empty()).then_some(Value::Array(all))
+    });
+    let mut e = Element {
+        status: Status::Changed,
         tag: "AUTOSAR".into(),
-        paths: [present(0).then(String::new), present(1).then(String::new)],
+        paths: [0, 1].map(|side| values[side].is_some().then(String::new)),
         files: files.map(|n| (0..n as u32).collect()),
         moved_file: false,
         moved_package: false,
-        json,
+        renamed: false,
+        variant: None,
+        brief: None,
+        only_ids: false,
+        package_move: None,
+        json: [0, 1].map(|side| values[side].as_ref().map(Value::to_string)),
+    };
+    match &values {
+        [Some(l), Some(r)] => {
+            let (brief, only_ids) = detail::brief(l, r);
+            (e.brief, e.only_ids) = (Some(brief), only_ids);
+        }
+        [Some(_), None] => e.status = Status::LeftOnly,
+        _ => e.status = Status::RightOnly,
     }
+    Some(e)
 }
 
 /// Files whose elements all went to one new file, which got them from nowhere else:
@@ -613,7 +901,7 @@ fn renamed_files(left: &[String], right: &[String], pairs: &[(Slot, Slot)]) -> V
     let (mut from, mut to) = (HashMap::<u32, u64>::new(), HashMap::<u32, u64>::new());
     for (l, r) in pairs {
         let (Some((key, l)), Some((_, r))) = (l, r) else { continue };
-        if key.1 == PACKAGE {
+        if key.is_package() {
             continue;
         }
         for &f in &l.files {
@@ -640,15 +928,19 @@ fn renamed_files(left: &[String], right: &[String], pairs: &[(Slot, Slot)]) -> V
 
 /// Pairs of elements that are in another package on the right: of one type and name,
 /// with at least half of their content in common, and no doubt about which is which.
-fn find_moves(left: &[Slot], right: &[Slot]) -> Vec<(usize, usize)> {
+/// Either of packages, for what they say of their own, or of all other elements.
+fn find_moves(left: &[Slot], right: &[Slot], of_packages: bool) -> Vec<(usize, usize)> {
+    let wanted = |slot: &'_ Slot| {
+        slot.as_ref().is_some_and(|(key, definition)| key.is_package() == of_packages && definition.listed())
+    };
     type Group = (Vec<usize>, Vec<usize>);
     let mut groups: BTreeMap<(&str, &str), Group> = BTreeMap::new();
-    for (i, slot) in left.iter().enumerate() {
-        let ((path, tag), _) = slot.as_ref().expect("not matched yet");
+    for (i, slot) in left.iter().enumerate().filter(|(_, slot)| wanted(slot)) {
+        let (Key { path, tag, .. }, _) = slot.as_ref().expect("not matched yet");
         groups.entry((tag, name(path))).or_default().0.push(i);
     }
-    for (i, slot) in right.iter().enumerate() {
-        let ((path, tag), _) = slot.as_ref().expect("not matched yet");
+    for (i, slot) in right.iter().enumerate().filter(|(_, slot)| wanted(slot)) {
+        let (Key { path, tag, .. }, _) = slot.as_ref().expect("not matched yet");
         if let Some(group) = groups.get_mut(&(tag.as_str(), name(path))) {
             group.1.push(i);
         }
@@ -656,10 +948,13 @@ fn find_moves(left: &[Slot], right: &[Slot]) -> Vec<(usize, usize)> {
     groups.retain(|_, (l, r)| !r.is_empty() && l.len().saturating_mul(r.len()) <= 1_000_000);
     let prints = |slots: &[Slot], side: fn(&Group) -> &Vec<usize>| -> HashMap<usize, Vec<u64>> {
         let wanted: Vec<usize> = groups.values().flat_map(|g| side(g).iter().copied()).collect();
-        wanted.into_par_iter().map(|i| (i, fingerprint(&slots[i].as_ref().expect("not matched yet").1.json))).collect()
+        wanted
+            .into_par_iter()
+            .map(|i| (i, fingerprint(&slots[i].as_ref().expect("not matched yet").1.json, None)))
+            .collect()
     };
     let (lp, rp) = (prints(left, |g| &g.0), prints(right, |g| &g.1));
-    let package_of = |slot: &Slot| package(&slot.as_ref().expect("not matched yet").0.0).to_owned();
+    let package_of = |slot: &Slot| package(&slot.as_ref().expect("not matched yet").0.path).to_owned();
 
     let mut out = Vec::new();
     let mut votes: HashMap<(String, String), u64> = HashMap::new();
@@ -712,18 +1007,160 @@ fn find_moves(left: &[Slot], right: &[Slot]) -> Vec<(usize, usize)> {
     out
 }
 
-/// What an element says, detail by detail and without order, UUIDs and the packages
-/// that references name, so that it is known again in another package.
-fn fingerprint(json: &str) -> Vec<u64> {
-    fn hash(key: &str, text: &str) -> u64 {
-        let mut h = DefaultHasher::new();
-        (key, if text.starts_with('/') { name(text) } else { text }).hash(&mut h);
-        h.finish()
+/// The packages that the move of an element from `left` to `right` is a part of: the
+/// outermost one that is gone from the right, or the one the element was in.
+fn package_move<'a>(left: &'a str, right: &'a str, packages: &HashSet<String>) -> (&'a str, &'a str) {
+    let nearest = (package(left), package(right));
+    let (mut from, mut to) = nearest;
+    let mut found = nearest;
+    loop {
+        if !packages.contains(from) {
+            found = (from, to);
+        }
+        // Below, both have the same packages.
+        if name(from) != name(to) || package(from).is_empty() || package(to).is_empty() {
+            return found;
+        }
+        (from, to) = (package(from), package(to));
     }
-    fn add(value: &Value, key: &str, out: &mut Vec<u64>) {
+}
+
+/// Where the packages of moved elements went, `packages` being those on the right.
+fn find_package_moves(pairs: &[(Slot, Slot)], packages: &HashSet<String>) -> Vec<PackageMove> {
+    let mut moves: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (l, r) in pairs {
+        let (Some((l, _)), Some((r, _))) = (l, r) else { continue };
+        if package(&l.path) != package(&r.path) {
+            let (from, to) = package_move(&l.path, &r.path, packages);
+            moves.entry(from).or_default().insert(to);
+        }
+    }
+    let mut out = Vec::new();
+    for (from, to) in moves {
+        let whole = to.len() == 1 && !from.is_empty() && !packages.contains(from);
+        out.extend(to.into_iter().map(|to| PackageMove { from: from.into(), to: to.into(), elements: 0, whole }));
+    }
+    out
+}
+
+/// Pairs of packages that say something of their own, and that moved as a whole.
+fn carried_packages(left: &[Slot], right: &[Slot], whole: &HashMap<String, String>) -> Vec<(usize, usize)> {
+    fn packages(slots: &[Slot]) -> impl Iterator<Item = (usize, &Key, &Definition)> {
+        let some = slots.iter().enumerate().filter_map(|(i, slot)| slot.as_ref().map(|(k, d)| (i, k, d)));
+        some.filter(|(_, key, _)| key.is_package())
+    }
+    let theirs: HashMap<&str, (usize, &Definition)> =
+        packages(right).map(|(i, key, d)| (key.path.as_str(), (i, d))).collect();
+    packages(left)
+        .filter_map(|(i, key, definition)| {
+            let &(j, other) = theirs.get(followed(&key.path, whole)?.as_str())?;
+            (definition.listed() || other.listed()).then_some((i, j))
+        })
+        .collect()
+}
+
+/// Pairs of elements with other names: of one type, and with one UUID or, in the same
+/// package, with nearly the same content, where no other element comes close.
+fn find_renames(left: &[Slot], right: &[Slot], whole: &HashMap<String, String>) -> Vec<(usize, usize)> {
+    /// Less content than this says too little to know an element by.
+    const DETAILS: usize = 5;
+    const ALIKE: f64 = 0.9;
+    const APART: f64 = 0.05;
+    fn get(slots: &[Slot], i: usize) -> &(Key, Definition) {
+        slots[i].as_ref().expect("not matched yet")
+    }
+    fn by_uuid<'a>(slots: &'a [Slot], open: &[usize]) -> HashMap<(&'a str, &'a str), Option<usize>> {
+        let mut found = HashMap::new();
+        for &i in open {
+            let (key, definition) = get(slots, i);
+            if let Some(uuid) = &definition.uuid {
+                found.entry((key.tag.as_str(), uuid.as_str())).and_modify(|at| *at = None).or_insert(Some(i));
+            }
+        }
+        found
+    }
+    let elements =
+        |slots: &[Slot]| -> Vec<usize> { (0..slots.len()).filter(|&i| !get(slots, i).0.is_package()).collect() };
+    let (mut ours, mut theirs) = (elements(left), elements(right));
+    let uuids = by_uuid(right, &theirs);
+    let mut out: Vec<(usize, usize)> =
+        by_uuid(left, &ours).into_iter().filter_map(|(uuid, i)| Some((i?, (*uuids.get(&uuid)?)?))).collect();
+    let (done_l, done_r): (HashSet<usize>, HashSet<usize>) = out.iter().copied().unzip();
+    ours.retain(|i| !done_l.contains(i));
+    theirs.retain(|i| !done_r.contains(i));
+
+    type Group = (Vec<usize>, Vec<usize>);
+    let mut groups: BTreeMap<(&str, String), Group> = BTreeMap::new();
+    for i in ours {
+        let key = &get(left, i).0;
+        let now = followed(package(&key.path), whole).unwrap_or_else(|| package(&key.path).to_owned());
+        groups.entry((&key.tag, now)).or_default().0.push(i);
+    }
+    for i in theirs {
+        let key = &get(right, i).0;
+        if let Some(group) = groups.get_mut(&(key.tag.as_str(), package(&key.path).to_owned())) {
+            group.1.push(i);
+        }
+    }
+    groups.retain(|_, (_, r)| !r.is_empty());
+    let prints = |slots: &[Slot], group: Vec<usize>| -> Vec<(usize, Vec<u64>)> {
+        let one = |i: usize| (i, fingerprint(&get(slots, i).1.json, Some(name(&get(slots, i).0.path))));
+        group.into_iter().map(one).filter(|(_, print)| print.len() >= DETAILS).collect()
+    };
+    let by_content: Vec<Vec<(usize, usize)>> = groups
+        .into_par_iter()
+        .map(|(_, (l, r))| {
+            let (mut l, mut r) = (prints(left, l), prints(right, r));
+            let mut counts: HashMap<&[u64], [usize; 2]> = HashMap::new();
+            l.iter().for_each(|(_, print)| counts.entry(print).or_default()[0] += 1);
+            r.iter().for_each(|(_, print)| counts.entry(print).or_default()[1] += 1);
+            let once: HashSet<Vec<u64>> =
+                counts.into_iter().filter(|(_, n)| *n == [1, 1]).map(|(print, _)| print.to_vec()).collect();
+            let place = |of: &[(usize, Vec<u64>)], print| of.iter().find(|(_, p)| p == print).map(|(i, _)| *i);
+            let mut found: Vec<_> = once.iter().filter_map(|p| Some((place(&l, p)?, place(&r, p)?))).collect();
+            l.retain(|(_, print)| !once.contains(print));
+            r.retain(|(_, print)| !once.contains(print));
+            if l.len().saturating_mul(r.len()) > 10_000 {
+                return found;
+            }
+            let alike: Vec<Vec<f64>> =
+                l.iter().map(|(_, a)| r.iter().map(|(_, b)| similarity(a, b)).collect()).collect();
+            for (i, row) in alike.iter().enumerate() {
+                for (j, &s) in row.iter().enumerate() {
+                    let near = |other: f64| other > s - APART;
+                    let doubt = row.iter().enumerate().any(|(k, &other)| k != j && near(other))
+                        || alike.iter().enumerate().any(|(k, row)| k != i && near(row[j]));
+                    if s >= ALIKE && !doubt {
+                        found.push((l[i].0, r[j].0));
+                    }
+                }
+            }
+            found
+        })
+        .collect();
+    out.extend(by_content.into_iter().flatten());
+    out
+}
+
+/// What an element says, detail by detail and without order, UUIDs and the packages
+/// that references name, so that it is known again in another package. With its `own`
+/// name left out, it is known under another name as well.
+fn fingerprint(json: &str, own: Option<&str>) -> Vec<u64> {
+    let hash = |key: &str, text: &str| {
+        let mut h = DefaultHasher::new();
+        let text = if text.starts_with('/') { name(text) } else { text };
+        match own {
+            Some(own) if text.trim() == own => (key, "\0").hash(&mut h),
+            // Names of what belongs to it are often made from its own.
+            Some(own) if own.len() > 3 => (key, text.replace(own, "\0")).hash(&mut h),
+            _ => (key, text).hash(&mut h),
+        }
+        h.finish()
+    };
+    fn add(value: &Value, key: &str, hash: &impl Fn(&str, &str) -> u64, out: &mut Vec<u64>) {
         match value {
             Value::String(text) => out.push(hash(key, text)),
-            Value::Array(items) => items.iter().for_each(|v| add(v, key, out)),
+            Value::Array(items) => items.iter().for_each(|v| add(v, key, hash, out)),
             Value::Object(map) => {
                 for (k, v) in map {
                     match k.as_str() {
@@ -734,9 +1171,9 @@ fn fingerprint(json: &str) -> Vec<u64> {
                                 .filter(|(k, _)| !matches!(k.as_str(), "UUID" | "S" | "T"))
                                 .map(|(k, v)| hash(k, v.as_str().unwrap_or_default())),
                         ),
-                        "@text" | "@content" | "@named" | "@references" => add(v, key, out),
-                        _ if k.starts_with('→') => add(v, key, out),
-                        _ => add(v, k, out),
+                        "@text" | "@content" | "@named" | "@references" => add(v, key, hash, out),
+                        _ if k.starts_with('→') => add(v, key, hash, out),
+                        _ => add(v, k, hash, out),
                     }
                 }
             }
@@ -745,7 +1182,7 @@ fn fingerprint(json: &str) -> Vec<u64> {
     }
     let mut out = Vec::new();
     match parse(json) {
-        Some(value) => add(&value, "", &mut out),
+        Some(value) => add(&value, "", &hash, &mut out),
         None => out.push(0),
     }
     out.sort_unstable();
@@ -763,16 +1200,6 @@ fn similarity(a: &[u64], b: &[u64]) -> f64 {
         }
     }
     if a.is_empty() && b.is_empty() { 1.0 } else { 2.0 * both as f64 / (a.len() + b.len()) as f64 }
-}
-
-/// Whether the left element becomes the right one when its references follow `moves`.
-fn follows(left: &str, right: &str, moves: &HashMap<String, String>) -> bool {
-    if moves.is_empty() {
-        return false;
-    }
-    let (Some(mut l), Some(r)) = (parse(left), parse(right)) else { return false };
-    follow(&mut l, false, moves);
-    l == r
 }
 
 fn follow(value: &mut Value, reference: bool, moves: &HashMap<String, String>) {
@@ -902,8 +1329,9 @@ mod tests {
         );
         assert_eq!(shown(&p), [(Status::Changed, "/P/A"), (Status::RightOnly, "/P/New"), (Status::LeftOnly, "/P/Old")]);
         assert!(p.elements[0].moved_file && !p.same_model());
-        assert!(p.elements[0].text(0).unwrap().contains("\"LENGTH\": \"1\""));
-        assert!(p.elements[0].text(1).unwrap().contains("\"LENGTH\": \"2\""));
+        assert_eq!(p.elements[0].text(0).unwrap(), "SHORT-NAME: A\nLENGTH: 1\n");
+        assert_eq!(p.elements[0].text(1).unwrap(), "SHORT-NAME: A\nLENGTH: 2\n");
+        assert_eq!(p.elements[0].brief.as_deref(), Some("LENGTH 1 → 2"));
     }
     #[test]
     fn references_follow_an_element_to_its_new_package() {
@@ -1048,8 +1476,12 @@ mod tests {
         assert_eq!(shown(&p), [(Status::Changed, "/P/A")]);
         assert_eq!(p.conflicts.len(), 2);
         assert_eq!((p.conflicts[0].side, p.conflicts[0].files.as_slice()), (0, &[0, 1][..]));
+        assert_eq!(p.elements[0].brief.as_deref(), Some("contradicting definitions on both sides"));
         let text = p.elements[0].text(0).unwrap();
-        assert!(text.contains("@definitions") && text.contains("\"1\"") && text.contains("\"2\""));
+        assert!(
+            text.contains("@definition 2") && text.contains("LENGTH: 1\n") && text.contains("LENGTH: 2\n"),
+            "{text}"
+        );
         // The same definition twice is no contradiction, wherever it is.
         let p = project(&[("a.arxml", one(1))], &[("a.arxml", one(1)), ("b.arxml", one(1))]);
         assert!(p.conflicts.is_empty() && p.same_model());
@@ -1093,6 +1525,293 @@ mod tests {
         let p = compare_with(&[("a.arxml", plain)], &[("a.arxml", noisy)], &opts);
         assert!(p.elements.is_empty() && p.same_model());
     }
+    /// A signal with enough to it to be known by its content.
+    fn rich(name: &str, length: u32, more: &str) -> String {
+        let details: String = (0..12).map(|i| format!("<D{i}>{i}</D{i}>")).collect();
+        let to = format!("<SYSTEM-SIGNAL-REF DEST=\"SYSTEM-SIGNAL\">/S/{name}_Sys</SYSTEM-SIGNAL-REF>");
+        signal(name, length, &(details + &to + more))
+    }
+    #[test]
+    fn a_package_has_no_uuid_when_every_file_gives_it_another() {
+        let one = |uuid: &str, name: &str| {
+            file(&package("P", &signal(name, 1, "")).replace("<AR-PACKAGE>", &format!("<AR-PACKAGE UUID=\"{uuid}\">")))
+        };
+        let split = [("a.arxml", one("1", "A")), ("b.arxml", one("2", "B"))];
+        let again = [("a.arxml", one("3", "A")), ("b.arxml", one("4", "B"))];
+        let whole = [("all.arxml", one("5", "A")), ("b.arxml", one("5", "B"))];
+        for other in [&again, &whole] {
+            let p = project(&split, other);
+            assert!(p.same_model() && p.conflicts.is_empty(), "{:?}", shown(&p));
+        }
+        // The one UUID of a package that is in one file counts, as anywhere else.
+        let p = project(&[("a.arxml", one("1", "A"))], &[("a.arxml", one("2", "A"))]);
+        assert_eq!((shown(&p), p.summary.only_ids), (vec![(Status::Changed, "/P")], 1));
+        assert!(p.elements[0].only_ids && p.elements[0].brief.as_deref().unwrap().starts_with("only UUIDs"));
+        // Other contradictions are still there.
+        let mut other = again.clone();
+        other[1].1 = other[1].1.replace("<ELEMENTS>", "<CATEGORY>X</CATEGORY><ELEMENTS>");
+        assert_eq!(shown(&project(&split, &other)), [(Status::Changed, "/P")]);
+    }
+    #[test]
+    fn comments_have_no_order_among_files() {
+        let (a, b) = (signal("A", 1, ""), signal("B", 2, ""));
+        let with = |comments: &str, elements: &str| {
+            file(&package("P", &format!("{comments}{elements}"))).replace("<AR-PACKAGES>", "<!-- top --><AR-PACKAGES>")
+        };
+        let whole = [("a.arxml", with("<!-- z --><!-- a -->", &format!("{a}{b}")))];
+        let split = [("a.arxml", with("<!-- a -->", &a)), ("b.arxml", with("<!-- z -->", &b))];
+        let p = project(&whole, &split);
+        assert!(p.same_model(), "{:?}", shown(&p));
+        // One that is new, gone or different still shows.
+        let other = [split[0].clone(), ("b.arxml", with("<!-- y -->", &b))];
+        let p = project(&whole, &other);
+        assert_eq!(p.elements.iter().filter(|e| e.status == Status::Changed).count(), 1);
+        assert_eq!((p.elements[0].path(), p.elements[0].brief.as_deref()), ("/P", Some("comments")));
+        // Within an element that several files share, too; in one file, they keep their place.
+        let l = |parts: &str| file(&package("P", &format!("<L><SHORT-NAME>L</SHORT-NAME>{parts}</L>")));
+        let whole = [("a.arxml", l("<!-- x --><V1>1</V1><!-- c --><V2>2</V2>"))];
+        let split = [("a.arxml", l("<!-- c --><V2>2</V2>")), ("b.arxml", l("<!-- x --><V1>1</V1>"))];
+        assert!(project(&whole, &split).same_model());
+        assert_eq!(project(&whole, &[("a.arxml", l("<!-- c --><V1>1</V1><!-- x --><V2>2</V2>"))]).summary.changed, 1);
+    }
+    #[test]
+    fn a_package_moves_as_a_whole_with_what_refers_to_it() {
+        let elements = |n: u32| (0..n).map(|i| signal(&format!("S{i}"), i, "")).collect::<String>();
+        let own = |name: &str, what: &str, inner: &str| {
+            format!("<AR-PACKAGE><SHORT-NAME>{name}</SHORT-NAME><CATEGORY>{what}</CATEGORY>{inner}</AR-PACKAGE>")
+        };
+        let bases = |to: &str| {
+            let to = format!("<PACKAGE-REF DEST=\"AR-PACKAGE\">{to}</PACKAGE-REF>");
+            format!(
+                "<REFERENCE-BASES><REFERENCE-BASE><SHORT-LABEL>b</SHORT-LABEL>{to}</REFERENCE-BASE></REFERENCE-BASES>"
+            )
+        };
+        let inner = |n: u32, what: &str| {
+            let sub = own("Sub", what, &format!("<ELEMENTS>{}</ELEMENTS>", signal("Deep", 9, "")));
+            format!("<ELEMENTS>{}</ELEMENTS><AR-PACKAGES>{sub}</AR-PACKAGES>", elements(n))
+        };
+        let left = [("a.arxml", file(&(own("Old", "X", &inner(3, "Y")) + &own("User", "U", &bases("/Old/Sub")))))];
+        let right = |what: &str| {
+            let new = own("New", "X", &inner(3, what));
+            let shared =
+                format!("<AR-PACKAGE><SHORT-NAME>Shared</SHORT-NAME><AR-PACKAGES>{new}</AR-PACKAGES></AR-PACKAGE>");
+            [("a.arxml", file(&(shared + &own("User", "U", &bases("/Shared/New/Sub")))))]
+        };
+        let p = project(&left, &right("Y"));
+        let moved = PackageMove { from: "/Old".into(), to: "/Shared/New".into(), elements: 4, whole: true };
+        assert_eq!(p.package_moves, [moved]);
+        let by = |p: &Project, status| {
+            p.elements.iter().filter(|e| e.status == status).map(|e| e.path().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(by(&p, Status::References), ["/User"]);
+        assert_eq!(p.elements.iter().filter(|e| e.package_move == Some(0)).count(), 4);
+        // The packages go with them, with what they say of their own.
+        assert!(by(&p, Status::Moved).contains(&"/Shared/New".to_owned()), "{:?}", shown(&p));
+        assert_eq!((p.summary.left_only, p.summary.right_only, p.summary.changed), (0, 0, 0));
+        let p = project(&left, &right("Z"));
+        assert_eq!(by(&p, Status::Changed), ["/Shared/New/Sub"]);
+        assert_eq!(
+            p.elements.iter().find(|e| e.status == Status::Changed).unwrap().brief.as_deref(),
+            Some("CATEGORY Y → Z")
+        );
+        // Of a package that is still there, some elements moved, not the package.
+        let side = |old: u32, new: u32| {
+            let all: Vec<String> = (0..8).map(|i| signal(&format!("S{i}"), i, "")).collect();
+            let (old, new) = (all[..old as usize].concat(), all[8 - new as usize..].concat());
+            [("a.arxml", file(&(package("Old", &old) + &package("New", &new) + &package("User", &bases("/Old")))))]
+        };
+        let p = project(&side(8, 0), &side(4, 4));
+        assert_eq!((p.package_moves.len(), p.package_moves[0].whole, p.package_moves[0].elements), (1, false, 4));
+    }
+    #[test]
+    fn an_element_with_another_name_is_found_again() {
+        let refer = |to: &str| signal("User", 1, &format!("<X-REF DEST=\"I-SIGNAL\">/P/{to}</X-REF>"));
+        let side = |name: &str, length, more: &str| {
+            let all = rich(name, length, more) + &rich("Other", 3, "<E>1</E><F>2</F>") + &refer(name);
+            let system = rich(&format!("{name}_Sys"), 1, "")
+                .replace("I-SIGNAL>", "SYSTEM-SIGNAL>")
+                .replace("_Sys_Sys", "_Sys/Part");
+            [("a.arxml", file(&(package("P", &all) + &package("S", &system))))]
+        };
+        let p = project(&side("Speed", 8, ""), &side("VehicleSpeed", 8, ""));
+        assert_eq!(
+            shown(&p),
+            [
+                (Status::References, "/P/User"),
+                (Status::Renamed, "/P/VehicleSpeed"),
+                (Status::Renamed, "/S/VehicleSpeed_Sys"),
+            ]
+        );
+        let e = &p.elements[1];
+        assert!(e.renamed && !e.moved_package && !p.same_model() && e.paths[0].as_deref() == Some("/P/Speed"));
+        // With another change besides, it is a changed element, which says only that.
+        let p = project(&side("Speed", 8, ""), &side("VehicleSpeed", 9, ""));
+        let e = p.elements.iter().find(|e| e.status == Status::Changed).unwrap();
+        assert!(e.renamed, "{:?}", shown(&p));
+        assert_eq!(e.brief.as_deref(), Some("LENGTH 8 → 9"));
+
+        // By UUID, whatever else is different, and also when UUIDs are ignored.
+        let id = |name: &str, length, uuid: &str| {
+            [(
+                "a.arxml",
+                file(&package(
+                    "P",
+                    &signal(name, length, "").replace("<I-SIGNAL>", &format!("<I-SIGNAL UUID=\"{uuid}\">")),
+                )),
+            )]
+        };
+        let mut opts = CompareOptions::default();
+        for ignored in [false, true] {
+            opts.arxml.uuids = ignored;
+            let p = compare_with(&id("A", 1, "u"), &id("B", 2, "u"), &opts);
+            assert_eq!((shown(&p), p.elements[0].renamed), (vec![(Status::Changed, "/P/B")], true));
+            let p = compare_with(&id("A", 1, "u"), &id("B", 1, "u"), &opts);
+            assert_eq!(shown(&p), [(Status::Renamed, "/P/B")]);
+        }
+        // Too little content to know it by, or too much alike, is no renaming.
+        assert_eq!(project(&id("A", 1, "u"), &id("B", 1, "v")).summary.left_only, 1);
+        let two = |a: &str, b: &str| [("a.arxml", file(&package("P", &(rich(a, 1, "") + &rich(b, 1, "")))))];
+        let p = project(&two("Abcd", "Bcde"), &two("Cdef", "Defg"));
+        assert_eq!((p.summary.left_only, p.summary.right_only, p.summary.renamed), (2, 2, 0));
+    }
+    #[test]
+    fn variants_of_an_element_do_not_contradict_each_other() {
+        let point = |label: &str, value: &str| {
+            let label = if label.is_empty() { String::new() } else { format!("<SHORT-LABEL>{label}</SHORT-LABEL>") };
+            format!(
+                "<VARIATION-POINT>{label}<SW-SYSCOND BINDING-TIME=\"PRE-COMPILE-TIME\">{value}</SW-SYSCOND></VARIATION-POINT>"
+            )
+        };
+        for (one, other) in [("Left", "Right"), ("", "")] {
+            let side = |a, b| {
+                let all = signal("A", a, &point(one, "Driver == 1")) + &signal("A", b, &point(other, "Driver == 2"));
+                [("a.arxml", file(&package("P", &all)))]
+            };
+            let p = project(&side(1, 2), &side(1, 3));
+            assert!(p.conflicts.is_empty());
+            assert_eq!((shown(&p), p.summary.same), (vec![(Status::Changed, "/P/A")], 1));
+            assert_eq!(p.elements[0].variant.as_deref(), Some(if other.is_empty() { "Driver == 2" } else { other }));
+            assert_eq!(p.elements[0].brief.as_deref(), Some("LENGTH 2 → 3"));
+        }
+        // A side with one of two variants has that one, and lacks the other.
+        let both = signal("A", 1, &point("L", "1")) + &signal("A", 2, &point("R", "2"));
+        let p = project(
+            &[("a.arxml", file(&package("P", &both)))],
+            &[("a.arxml", file(&package("P", &signal("A", 1, &point("L", "1")))))],
+        );
+        assert_eq!((shown(&p), p.summary.same), (vec![(Status::LeftOnly, "/P/A")], 1));
+        // Alone, an element with another condition is a changed element.
+        let alone = |condition: &str| [("a.arxml", file(&package("P", &signal("A", 1, &point("", condition)))))];
+        let p = project(&alone("1"), &alone("2"));
+        assert_eq!((shown(&p), &p.elements[0].variant), (vec![(Status::Changed, "/P/A")], &None));
+        // The same variant twice, with other content, is still a contradiction.
+        let twice = signal("A", 1, &point("L", "1")) + &signal("A", 2, &point("L", "1"));
+        let p = project(&[("a.arxml", file(&package("P", &twice)))], &alone("1"));
+        assert_eq!((p.conflicts.len(), p.conflicts[0].files.as_slice()), (1, &[0][..]));
+    }
+    #[test]
+    fn differences_are_told_in_a_few_words() {
+        let id = |uuid: &str| format!("<X UUID=\"{uuid}\"><V>1</V></X>");
+        let reference = |to: &str| format!("<X-REF DEST=\"X\">{to}</X-REF>");
+        let parameter = |name: &str, value: &str| {
+            let definition = format!("<DEFINITION-REF DEST=\"D\">/AUTOSAR/Com/{name}</DEFINITION-REF>");
+            format!("<ECUC-NUMERICAL-PARAM-VALUE>{definition}<VALUE>{value}</VALUE></ECUC-NUMERICAL-PARAM-VALUE>")
+        };
+        let list =
+            |items: &[&str]| format!("<X-REFS>{}</X-REFS>", items.iter().map(|i| reference(i)).collect::<String>());
+        let container = |name: &str, inner: &str| format!("<CS><C><SHORT-NAME>{name}</SHORT-NAME>{inner}</C></CS>");
+        for (left, right, expected) in [
+            ("<INIT>1</INIT>".into(), String::new(), "removed INIT 1"),
+            (String::new(), "<INIT/>".into(), "added INIT"),
+            ("<INIT>1</INIT>".into(), "<INIT/>".into(), "INIT 1 → (empty)"),
+            (reference("/A/B"), reference("/A/C"), "X-REF B → C"),
+            (reference("/A/B"), reference("/D/B"), "X-REF /A/B → /D/B"),
+            (reference("/A/B"), reference("/A/B").replace("\"X\"", "\"Y\""), "X-REF DEST X → Y"),
+            (list(&["/a", "/b", "/c"]), list(&["/a", "/n", "/b", "/c"]), "added X-REF /n"),
+            (list(&["/a", "/b"]), list(&["/b", "/a"]), "order of X-REFS"),
+            (container("One", "<V>1</V>"), container("One", "<V>2</V>"), "One/V 1 → 2"),
+            (container("One", "<V>1</V>"), container("Two", "<V>1</V>"), "removed C One, added C Two"),
+            (
+                container("Sig", &(parameter("Size", "8") + &parameter("Pos", "0"))),
+                container("Sig", &(parameter("Size", "16") + &parameter("Pos", "0"))),
+                "Sig/Size 8 → 16",
+            ),
+            (id("1") + "<V>1</V>", id("2") + "<V>2</V>", "V 1 → 2"),
+            (id("1"), id("2"), "only UUIDs, timestamps or checksums"),
+            (
+                "<A>1</A><B>1</B><C>1</C><E>1</E>".into(),
+                "<A>2</A><B>2</B><C>2</C><E>2</E>".into(),
+                "A 1 → 2, B 1 → 2, C 1 → 2, 1 more",
+            ),
+        ] {
+            let side = |more: &str| [("a.arxml", file(&package("P", &signal("A", 1, more))))];
+            let p = project(&side(&left), &side(&right));
+            assert_eq!(p.elements[0].brief.as_deref(), Some(expected));
+            // Whatever differs shows in the outline as well.
+            assert_ne!(p.elements[0].text(0), p.elements[0].text(1), "{expected}");
+        }
+    }
+    #[test]
+    fn an_outline_shows_values_that_look_alike_apart() {
+        let side = |more: &str| [("a.arxml", file(&package("P", &signal("A", 1, more))))];
+        for (left, right) in [
+            ("<V/>", "<V>\n</V>"),
+            ("<V>a</V>", "<V> a</V>"),
+            ("<V>a</V>", "<V>\"a\"</V>"),
+            ("<V>a b</V>", "<V>a\nb</V>"),
+            ("<V/>", ""),
+            ("<V X=\"1\">a</V>", "<V X=\"1]: a\"/>"),
+            ("<V>&lt;!-- c --></V>", "<V><!-- c --></V>"),
+            ("<V><W>1</W></V>", "<V>W: 1</V>"),
+        ] {
+            let p = project(&side(left), &side(right));
+            assert_eq!(p.summary.changed, 1);
+            assert_ne!(p.elements[0].text(0), p.elements[0].text(1), "{left} {right}");
+        }
+    }
+    #[test]
+    fn reports_hold_every_difference_and_run_nothing() {
+        use report::{Format, write};
+        let p = project(
+            &[(
+                "a.arxml",
+                file(&(package("P", &signal("A", 1, "")) + &package("Q", &(rich("X", 1, "") + &rich("Y", 2, ""))))),
+            )],
+            &[
+                (
+                    "a.arxml",
+                    file(
+                        &(package("P", &signal("A", 2, "<V>&lt;script>,\"</V>"))
+                            + &package("R", &(rich("X", 1, "") + &rich("Y", 2, "")))),
+                    ),
+                ),
+                ("=1+1.arxml", file(&package("P", &signal("New", 1, "")))),
+                ("bad.arxml", "<AUTOSAR>".into()),
+            ],
+        );
+        let csv = write(&p, ["l", "r"], "", Format::Csv);
+        assert!(csv.starts_with("\u{feff}Status,") && csv.lines().count() == 1 + p.elements.len() + 1, "{csv}");
+        assert!(
+            csv.contains("Changed,/P/A,I-SIGNAL,,\"LENGTH 1 → 2, added V <script>,\"\"\",,a.arxml,a.arxml\r\n"),
+            "{csv}"
+        );
+        assert!(csv.contains(",'=1+1.arxml\r\n") && csv.contains("Moved,/R/X,I-SIGNAL,,,/Q/X,"), "{csv}");
+        let html = write(&p, ["l<b>", "r"], "comments", Format::Html);
+        for part in [
+            "l&lt;b&gt;",
+            "Ignored: comments.",
+            "&lt;script&gt;",
+            "<code>/Q</code> → <code>/R</code>, 2 elements",
+            "bad.arxml",
+        ] {
+            assert!(html.contains(part), "{part}\n{html}");
+        }
+        assert!(!html.contains("<script") && !html.contains("<b>\""));
+        assert_eq!(
+            [Format::of("a/b.CSV"), Format::of("x.htm"), Format::of("x.txt"), Format::of("csv")],
+            [Some(Format::Csv), Some(Format::Html), None, None]
+        );
+    }
     #[test]
     fn unreadable_files_are_reported_and_the_rest_is_compared() {
         let good = file(&package("P", &signal("A", 1, "")));
@@ -1132,7 +1851,7 @@ mod tests {
         };
         let p = project(&[("a.arxml", deep("1"))], &[("a.arxml", deep("2")), ("b.arxml", deep("2"))]);
         assert_eq!(shown(&p), [(Status::Changed, "/P/N0")]);
-        assert!(p.elements[0].text(1).unwrap().contains("\"V\": \"2\""));
+        assert!(p.elements[0].text(1).unwrap().contains("V: 2\n"));
     }
     #[test]
     fn any_spread_over_files_is_the_same_model_and_any_change_is_found() {

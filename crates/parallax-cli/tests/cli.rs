@@ -534,10 +534,10 @@ fn arxml_projects_are_compared_as_one_model() {
     assert_eq!(code, 1);
     for part in [
         "≠ /P/Speed  I-SIGNAL  [all.arxml]\n",
-        "      -      \"LENGTH\": \"8\"\n      +      \"LENGTH\": \"16\"\n",
+        "      -LENGTH: 8\n      +LENGTH: 16\n",
         "⇄ /Q/Diag  I-SIGNAL  [all.arxml → diag.arxml]  moved from /P/Diag",
         "→ /P/Rain  I-SIGNAL  [all.arxml]",
-        "1 same, 1 changed, 1 moved, 0 with only references following a move, 0 left only, 1 right only",
+        "1 same, 1 changed, 1 moved, 0 renamed, 0 with only references following a move, 0 left only, 1 right only",
     ] {
         assert!(out.contains(part), "{part}\n{out}");
     }
@@ -547,6 +547,20 @@ fn arxml_projects_are_compared_as_one_model() {
     let moved = &value["elements"][2];
     assert_eq!((moved["leftPath"].as_str(), moved["rightPath"].as_str()), (Some("/P/Diag"), Some("/Q/Diag")));
     assert_eq!(moved["rightFiles"][0], "diag.arxml");
+    assert_eq!(value["elements"][1]["differences"].as_str(), Some("LENGTH 8 → 16"), "{value}");
+    // The same as a file, next to the usual output.
+    let report = dir.path().join("report.CSV");
+    let (code, out) = compare("l", "r", &["--report", report.to_str().unwrap()]);
+    assert_eq!((code, out.contains("≠ /P/Speed")), (1, true));
+    let text = fs::read_to_string(&report).unwrap();
+    assert!(text.contains("Moved,/Q/Diag,I-SIGNAL,,,/P/Diag,all.arxml,diag.arxml"), "{text}");
+    assert_eq!(compare("l", "r", &["--report", "report.txt"]).0, 2);
+    assert_eq!(parallax(&[&side("l"), &side("r"), "--report", report.to_str().unwrap()]).0, 2);
+    // A package that moved with all its elements is one line.
+    write("q", "all.arxml", "Q", &[signal("Speed", 8), signal("Diag", 64), signal("Door", 2)]);
+    let out = compare("l", "q", &[]).1;
+    assert!(out.contains("⇄ /P → /Q  3 elements\n") && !out.contains("/Q/Diag"), "{out}");
+    assert!(compare("l", "q", &["--all"]).1.contains("⇄ /Q/Diag"));
     // The usual patterns choose the files.
     assert_eq!(compare("split", "l", &["-x", "sub"]).0, 1);
 
