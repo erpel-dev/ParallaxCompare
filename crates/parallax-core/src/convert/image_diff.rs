@@ -137,6 +137,14 @@ fn deep(img: DynamicImage) -> Option<DynamicImage> {
 /// Per pixel, whether it differs in all bits the images have; `None` when both
 /// have 8 bits per channel, which the 8-bit comparison covers.
 fn deep_differences(a: (&RgbaImage, Option<DynamicImage>), b: (&RgbaImage, Option<DynamicImage>)) -> Option<Vec<bool>> {
+    // Images of one kind are compared as they are, without a converted copy of each.
+    if let (Some(a), Some(b)) = (&a.1, &b.1)
+        && a.color() == b.color()
+    {
+        let size = a.color().bytes_per_pixel() as usize;
+        let pixels = a.as_bytes().chunks(size).zip(b.as_bytes().chunks(size));
+        return Some(pixels.map(|(p, q)| p != q).collect());
+    }
     if a.1.is_none() && b.1.is_none() {
         return None;
     }
@@ -147,9 +155,9 @@ fn deep_differences(a: (&RgbaImage, Option<DynamicImage>), b: (&RgbaImage, Optio
     let float = |img: &DynamicImage| matches!(img, DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_));
     Some(if float(&a) || float(&b) {
         let bits = |p: &image::Rgba<f32>| p.0.map(f32::to_bits);
-        a.to_rgba32f().pixels().zip(b.to_rgba32f().pixels()).map(|(p, q)| bits(p) != bits(q)).collect()
+        a.into_rgba32f().pixels().zip(b.into_rgba32f().pixels()).map(|(p, q)| bits(p) != bits(q)).collect()
     } else {
-        a.to_rgba16().pixels().zip(b.to_rgba16().pixels()).map(|(p, q)| p != q).collect()
+        a.into_rgba16().pixels().zip(b.into_rgba16().pixels()).map(|(p, q)| p != q).collect()
     })
 }
 
@@ -158,68 +166,115 @@ fn deep_differences(a: (&RgbaImage, Option<DynamicImage>), b: (&RgbaImage, Optio
 /// different, as nothing shows that it is the same.
 fn later_images_differ(left: &[u8], right: &[u8]) -> Option<&'static str> {
     let (lf, rf) = (image::guess_format(left).ok()?, image::guess_format(right).ok()?);
-    if lf == ImageFormat::Ico && rf == ImageFormat::Ico {
-        let (l, r) = (icon_images(left), icon_images(right));
-        return ((l.len() > 1 || r.len() > 1) && l != r)
-            .then_some("The icons hold several sizes, and not all of them are stored alike");
-    }
-    if lf == ImageFormat::Tiff || rf == ImageFormat::Tiff {
-        return (!same_pages(left, right, [lf, rf]).unwrap_or(false))
-            .then_some("The first pages are equal, but later pages differ");
-    }
-    (!same_frames(frames(left, lf), frames(right, rf)))
-        .then_some("The first frames are equal, but later frames or their timing differ")
+    let (same, what) = match (lf, rf) {
+        (ImageFormat::Ico, ImageFormat::Ico) => (same_icons(left, right), "The icons differ in another of their sizes"),
+        (ImageFormat::Tiff, ImageFormat::Tiff) => {
+            (same_pages(left, right).unwrap_or(false), "The first pages are equal, but later pages differ")
+        }
+        _ => match (animation(left, lf), animation(right, rf)) {
+            (Some(l), Some(r)) => {
+                (same_frames(l, r), "The first frames are equal, but later frames, their timing or repetition differ")
+            }
+            // Of different kinds: the same only when neither holds more than one image.
+            _ => (
+                !holds_several(left, lf) && !holds_several(right, rf),
+                "The first images are equal, but one file holds more of them",
+            ),
+        },
+    };
+    (!same).then_some(what)
 }
 
-/// The images of an icon file, each with its entry in the directory less its offset.
-fn icon_images(data: &[u8]) -> Vec<(&[u8], &[u8])> {
+/// Whether a file holds more than one image; one that cannot be read may.
+fn holds_several(data: &[u8], format: ImageFormat) -> bool {
+    match format {
+        ImageFormat::Ico => icon_entries(data).len() > 1,
+        ImageFormat::Tiff => tiff::decoder::Decoder::new(Cursor::new(data)).map_or(true, |d| d.more_images()),
+        _ => animation(data, format).is_some_and(|a| {
+            let mut frames = a.frames;
+            let first = frames.next();
+            // An animated PNG can show another image where animations are not supported.
+            let is_the_image = first.is_some_and(|frame| {
+                let image = image::load_from_memory_with_format(data, format);
+                frame.is_ok_and(|f| image.is_ok_and(|i| i.into_rgba8() == *f.buffer()))
+            });
+            !is_the_image || frames.next().is_some()
+        }),
+    }
+}
+
+/// The images of an icon file, each with its entry in the directory.
+fn icon_entries(data: &[u8]) -> Vec<(&[u8; 16], &[u8])> {
     let count = data.get(4..6).map_or(0, |n| u16::from_le_bytes([n[0], n[1]]) as usize);
-    let mut images: Vec<_> = data
-        .get(6..)
-        .unwrap_or_default()
-        .as_chunks::<16>()
-        .0
+    let entries = data.get(6..).unwrap_or_default().as_chunks::<16>().0;
+    let number = |e: &[u8; 16], at: usize| u32::from_le_bytes([e[at], e[at + 1], e[at + 2], e[at + 3]]) as usize;
+    entries
         .iter()
         .take(count)
-        .map(|entry| {
-            let number =
-                |at: usize| u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]) as usize;
-            let (size, offset) = (number(8), number(12));
-            (&entry[..8], data.get(offset..offset.saturating_add(size)).unwrap_or_default())
-        })
-        .collect();
-    images.sort_unstable();
-    images
+        .map(|e| (e, data.get(number(e, 12)..).and_then(|d| d.get(..number(e, 8))).unwrap_or_default()))
+        .collect()
 }
 
-/// The frames of an animated image; `None` for a still one.
-fn frames(data: &[u8], format: ImageFormat) -> Option<image::Frames<'_>> {
+/// Whether two icon files hold the same images, in any order and encoding. One that
+/// cannot be decoded is compared as it is stored.
+fn same_icons(left: &[u8], right: &[u8]) -> bool {
+    let images = |data: &[u8]| {
+        let mut images: Vec<(u32, u32, Vec<u8>)> = icon_entries(data)
+            .into_iter()
+            .map(|(entry, image)| {
+                // As an icon file of its own, with the image right behind the directory.
+                let mut single = vec![0, 0, 1, 0, 1, 0];
+                single.extend_from_slice(&entry[..12]);
+                single.extend_from_slice(&22u32.to_le_bytes());
+                single.extend_from_slice(image);
+                match image::load_from_memory_with_format(&single, ImageFormat::Ico) {
+                    Ok(img) => (img.width(), img.height(), img.into_rgba8().into_raw()),
+                    Err(_) => (0, 0, [&entry[..8], image].concat()),
+                }
+            })
+            .collect();
+        images.sort_unstable();
+        images
+    };
+    images(left) == images(right)
+}
+
+struct Animation<'a> {
+    frames: image::Frames<'a>,
+    repeats: image::metadata::LoopCount,
+}
+
+/// The frames of an animated image; `None` for a still one (but a GIF, which is
+/// read as an animation of one frame).
+fn animation(data: &[u8], format: ImageFormat) -> Option<Animation<'_>> {
+    fn of<'a>(decoder: impl AnimationDecoder<'a>) -> Animation<'a> {
+        Animation { repeats: decoder.loop_count(), frames: decoder.into_frames() }
+    }
     let data = Cursor::new(data);
     match format {
-        ImageFormat::Gif => Some(image::codecs::gif::GifDecoder::new(data).ok()?.into_frames()),
+        ImageFormat::Gif => Some(of(image::codecs::gif::GifDecoder::new(data).ok()?)),
         ImageFormat::WebP => {
             let decoder = image::codecs::webp::WebPDecoder::new(data).ok()?;
-            decoder.has_animation().then(|| decoder.into_frames())
+            decoder.has_animation().then(|| of(decoder))
         }
         ImageFormat::Png => {
             let decoder = image::codecs::png::PngDecoder::new(data).ok()?;
-            decoder.is_apng().ok()?.then(|| decoder.apng().ok()).flatten().map(AnimationDecoder::into_frames)
+            decoder.is_apng().ok()?.then(|| decoder.apng().ok()).flatten().map(of)
         }
         _ => None,
     }
 }
 
-fn same_frames(left: Option<image::Frames<'_>>, right: Option<image::Frames<'_>>) -> bool {
-    let (mut left, mut right) = match (left, right) {
-        (None, None) => return true,
-        (Some(l), Some(r)) => (l, r),
-        // An animation of one frame is a still image.
-        (Some(one), None) | (None, Some(one)) => return one.take(2).count() < 2,
+fn same_frames(mut left: Animation<'_>, mut right: Animation<'_>) -> bool {
+    let mut count = 0;
+    let times = |a: &Animation| match a.repeats {
+        image::metadata::LoopCount::Infinite => 0,
+        image::metadata::LoopCount::Finite(n) => n.get(),
     };
-    let (mut count, mut same_timing) = (0, true);
+    let mut same_timing = times(&left) == times(&right);
     loop {
-        match (left.next(), right.next()) {
-            // How long a frame is shown means nothing when it is the only one.
+        match (left.frames.next(), right.frames.next()) {
+            // Time and repetition mean nothing for a single frame.
             (None, None) => return same_timing || count < 2,
             (Some(Ok(l)), Some(Ok(r))) => {
                 count += 1;
@@ -233,30 +288,24 @@ fn same_frames(left: Option<image::Frames<'_>>, right: Option<image::Frames<'_>>
     }
 }
 
-/// Whether the pages of two files are the same, where one that is no TIFF has one.
-fn same_pages(left: &[u8], right: &[u8], formats: [ImageFormat; 2]) -> Option<bool> {
-    let open = |data, format| match format {
-        ImageFormat::Tiff => tiff::decoder::Decoder::new(Cursor::new(data)).ok().map(Some),
-        _ => Some(None),
-    };
-    match (open(left, formats[0])?, open(right, formats[1])?) {
-        (Some(mut l), Some(mut r)) => loop {
-            match (l.more_images(), r.more_images()) {
-                (false, false) => return Some(true),
-                (true, true) => {}
-                _ => return Some(false),
-            }
-            l.next_image().ok()?;
-            r.next_image().ok()?;
-            if l.dimensions().ok()? != r.dimensions().ok()?
-                || l.colortype().ok()? != r.colortype().ok()?
-                || l.read_image().ok()?.as_buffer(0).as_bytes() != r.read_image().ok()?.as_buffer(0).as_bytes()
-            {
-                return Some(false);
-            }
-        },
-        (Some(one), None) | (None, Some(one)) => Some(!one.more_images()),
-        (None, None) => Some(true),
+/// Whether the pages of two TIFF files are the same; `None` when one cannot be read.
+fn same_pages(left: &[u8], right: &[u8]) -> Option<bool> {
+    let open = |data| tiff::decoder::Decoder::new(Cursor::new(data)).ok();
+    let (mut l, mut r) = (open(left)?, open(right)?);
+    loop {
+        match (l.more_images(), r.more_images()) {
+            (false, false) => return Some(true),
+            (true, true) => {}
+            _ => return Some(false),
+        }
+        l.next_image().ok()?;
+        r.next_image().ok()?;
+        if l.dimensions().ok()? != r.dimensions().ok()?
+            || l.colortype().ok()? != r.colortype().ok()?
+            || l.read_image().ok()?.as_buffer(0).as_bytes() != r.read_image().ok()?.as_buffer(0).as_bytes()
+        {
+            return Some(false);
+        }
     }
 }
 
@@ -361,6 +410,11 @@ pub fn image_diff(name: &str, left: Option<&[u8]>, right: Option<&[u8]>) -> Resu
 /// Whether two encoded images have identical pixels, in every frame or page.
 pub fn pixels_equal(left: &[u8], right: &[u8]) -> Option<bool> {
     let (a, b) = (image::load_from_memory(left).ok()?, image::load_from_memory(right).ok()?);
+    if a.color() == b.color() {
+        let same = (a.width(), a.height()) == (b.width(), b.height()) && a.as_bytes() == b.as_bytes();
+        drop((a, b));
+        return Some(same && later_images_differ(left, right).is_none());
+    }
     let (a8, b8) = (a.to_rgba8(), b.to_rgba8());
     if a8.dimensions() != b8.dimensions() || a8.as_raw() != b8.as_raw() {
         return Some(false);
@@ -404,6 +458,73 @@ mod tests {
         let still = encode_png(&RgbaImage::from_pixel(4, 4, image::Rgba(RED))).unwrap();
         assert_eq!(note(&gif(&[(RED, 50)]), &still), None, "a still GIF and a PNG");
         assert!(note(&two, &still).is_some(), "an animation and a PNG");
+    }
+
+    #[test]
+    fn repetition_counts() {
+        let twice = |repeat| {
+            let mut out = Vec::new();
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+            encoder.set_repeat(repeat).unwrap();
+            for grey in [1, 200] {
+                let img = RgbaImage::from_pixel(4, 4, image::Rgba([grey, grey, grey, 255]));
+                encoder.encode_frame(image::Frame::new(img)).unwrap();
+            }
+            drop(encoder);
+            out
+        };
+        use image::codecs::gif::Repeat;
+        assert!(note(&twice(Repeat::Infinite), &twice(Repeat::Finite(1))).is_some());
+        assert_eq!(note(&twice(Repeat::Infinite), &twice(Repeat::Infinite)), None);
+    }
+
+    /// An icon of several sizes, each stored as the PNG or the BMP given.
+    fn icon(images: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![0, 0, 1, 0, images.len() as u8, 0];
+        let mut at = 6 + 16 * images.len();
+        for (size, data) in images {
+            out.extend_from_slice(&[*size, *size, 0, 0, 1, 0, 32, 0]);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(at as u32).to_le_bytes());
+            at += data.len();
+        }
+        images.iter().for_each(|(_, data)| out.extend_from_slice(data));
+        out
+    }
+
+    #[test]
+    fn all_sizes_of_an_icon_count() {
+        let png = |size: u8, color: [u8; 4]| {
+            (size, encode_png(&RgbaImage::from_pixel(size as u32, size as u32, image::Rgba(color))).unwrap())
+        };
+        // The same pixels as a bitmap: a header with twice the height, BGRA rows, and the mask.
+        let bmp = |size: u8, [r, g, b, a]: [u8; 4]| {
+            let (n, mut out) = (size as u32, Vec::new());
+            for v in [40, n, 2 * n, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend((0..n * n).flat_map(|_| [b, g, r, a]));
+            out.extend(vec![0; (n.div_ceil(32) * 4 * n) as usize]);
+            (size, out)
+        };
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let both = icon(&[png(16, RED), png(8, RED)]);
+        assert_eq!(note(&both, &icon(&[png(8, RED), png(16, RED)])), None, "another order");
+        assert_eq!(note(&both, &icon(&[bmp(16, RED), bmp(8, RED)])), None, "another encoding");
+        assert!(note(&both, &icon(&[png(16, RED), png(8, BLUE)])).is_some(), "the small one differs");
+        assert!(note(&both, &png(16, RED).1).is_some(), "a PNG has one size");
+        assert_eq!(note(&icon(&[png(16, RED)]), &png(16, RED).1), None);
+    }
+
+    #[test]
+    fn a_page_is_no_animation() {
+        let mut page = Cursor::new(Vec::new());
+        let red = RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        DynamicImage::ImageRgba8(red).write_to(&mut page, ImageFormat::Tiff).unwrap();
+        let page = page.into_inner();
+        assert_eq!(note(&page, &gif(&[([255, 0, 0, 255], 50)])), None);
+        assert!(note(&page, &gif(&[([255, 0, 0, 255], 50), ([0, 0, 255, 255], 50)])).is_some());
     }
 
     #[test]

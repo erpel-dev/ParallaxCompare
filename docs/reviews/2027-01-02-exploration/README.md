@@ -46,10 +46,10 @@ All but 13, with tests:
 
 - **1** The DBC reader takes files cut anywhere. Any other reader that panics on a file now makes only that file different.
 - **2** Such names are listed and compared. Names that cannot be part of a path (`..`, and `\` on Windows) make their folder an error.
-- **3** Numbers are compared with every digit, also in the pretty-printed view, which rounded them too.
+- **3** Numbers are compared with every digit, also in the pretty-printed view, which rounded them too. Files where an object has a key twice are not "same data" as others.
 - **4** An entry that cannot be looked at makes its folder an error (exit 2).
-- **5** All frames, pages and bits are compared; for icons, the stored sizes.
-- **6** The hash is part of a package: another one makes the file different, and the *Dependencies* view shows its start on the package's line.
+- **5** All frames, their timing and repetition, all pages, all sizes of icons and all bits are compared, also between files of different formats.
+- **6** The hash is part of a package: another one makes the file different, and the *Dependencies* view shows it on the package's line.
 - **7** The CLI falls back to the text or bytes, with a note on stderr.
 - **8** The null device is an empty file with the other side's name.
 - **9** Such paths are resolved before the repository is opened.
@@ -58,9 +58,9 @@ All but 13, with tests:
 - **12** These entries are listed, and an error.
 - **14** XML names are recognised without loading the syntax definitions.
 - **15** The tests no longer depend on the system's language.
-- **16** A large context shows the whole file, and a rewritten tar keeps the attributes.
+- **16** A large context shows the whole file, and a rewritten tar keeps the attributes, also those for all entries (`git archive` writes the commit there).
 
-- **17** The container and the sizes are checked before calamine reads the file. About 385,000 damaged `.xls`, `.doc`, `.ppt` and `.dbc` files then caused no crash.
+- **17** The container and the sizes are checked before calamine reads the file. About 385,000 damaged `.xls`, `.doc`, `.ppt` and `.dbc` files then caused no crash. A review found one more way past the check, a row of cells that is longer than a sheet; that is closed as well.
 
 **13 is open**: the decision is made inside the merge engine (weave), and the apps only offer its result. Use `--strategy line` where that matters.
 

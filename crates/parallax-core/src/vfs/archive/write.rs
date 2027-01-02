@@ -12,7 +12,7 @@ use std::io::{self, Cursor, Write};
 use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime};
 
-use super::{ArchiveData, ArchiveFormat, ArchiveFs, ArchiveReader, Backend, civil_to_unix, tar_reader};
+use super::{ArchiveData, ArchiveFormat, ArchiveFs, ArchiveReader, Backend, OUTSIDE, civil_to_unix, tar_reader};
 use crate::progress::Progress;
 use crate::vfs::{Change, Data, EntryKind, Vfs, normalize};
 use crate::{Error, Result};
@@ -37,6 +37,15 @@ impl ArchiveFs {
                     self.label()
                 )));
             }
+        }
+        // Those entries are kept as they are, so a change to them would do nothing.
+        let outside = |path: &str| is_within(path, OUTSIDE) && self.index.dirs.contains_key(OUTSIDE);
+        if let Some(path) = edits.removed.iter().chain(edits.puts.iter().map(|p| &p.path)).find(|p| outside(p)) {
+            return Err(Error::Unsupported(format!(
+                "{path} in {} cannot be changed: {}",
+                self.label(),
+                super::LEADS_OUT
+            )));
         }
         progress.expect(edits.puts.len() as u64);
         match &self.backend {
@@ -308,7 +317,14 @@ fn write_tar(data: &ArchiveData, format: ArchiveFormat, edits: &Edits, progress:
         let mut entry = entry.map_err(Error::archive)?;
         let path = entry.path().map_err(Error::archive)?.into_owned();
         let entry_type = entry.header().entry_type();
-        if entry_type.is_pax_global_extensions() || edits.drops(&path.to_string_lossy()) {
+        if entry_type.is_pax_global_extensions() {
+            // Attributes of all entries after it, and what `git archive` writes the
+            // commit into: copied as it is, in its place.
+            let header = entry.header().clone();
+            tar.append(&header, &mut entry).map_err(Error::archive)?;
+            continue;
+        }
+        if edits.drops(&path.to_string_lossy()) {
             continue;
         }
         // Extended attributes, sub-second times and large ids are in records of their

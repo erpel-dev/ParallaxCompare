@@ -54,9 +54,9 @@ impl LocalFs {
 
     /// The path of `rel` below the root, or `None` when `rel` names something
     /// outside the tree. Every lookup and write goes through here, so a path that
-    /// escaped would have to get past `check_rel` first.
+    /// escaped would have to get past `check_tree_rel` first.
     fn abs(&self, path: &str) -> Option<PathBuf> {
-        crate::vfs::check_rel(path).ok()?;
+        crate::vfs::check_tree_rel(path).ok()?;
         let mut p = self.root.clone();
         p.extend(path.split('/').filter(|part| !part.is_empty() && *part != "."));
         Some(p)
@@ -93,7 +93,7 @@ fn snapshot_of(root: &Path, index: &IndexInfo, mark_ignored: bool) -> Snapshot {
     let mut snapshot = Snapshot::default();
     snapshot.dirs.insert(String::new(), Vec::new());
     snapshot.insert(walk(root, root, None, index));
-    add_tracked(root, &mut snapshot.dirs, &index.paths);
+    add_tracked(root, &mut snapshot, &index.paths);
     if mark_ignored {
         let dirs: Vec<String> = snapshot.dirs.keys().cloned().collect();
         add_ignored(root, &mut snapshot, dirs);
@@ -231,7 +231,8 @@ fn insert_walked(dirs: &mut HashMap<String, Vec<Entry>>, walked: Vec<(String, En
 }
 
 /// Adds tracked files (and their folders) that ignore rules removed from the walk.
-fn add_tracked(root: &Path, dirs: &mut HashMap<String, Vec<Entry>>, tracked: &[String]) {
+fn add_tracked(root: &Path, snapshot: &mut Snapshot, tracked: &[String]) {
+    let Snapshot { dirs, unreadable } = snapshot;
     let mut present: HashSet<String> = HashSet::with_capacity(tracked.len());
     for (dir, entries) in dirs.iter() {
         for entry in entries {
@@ -249,7 +250,14 @@ fn add_tracked(root: &Path, dirs: &mut HashMap<String, Vec<Entry>>, tracked: &[S
             if !present.contains(&child) {
                 let mut abs = root.to_path_buf();
                 abs.extend(child.split('/'));
-                let Ok(Some(entry)) = entry_from_path(&abs, part.to_string()) else { break };
+                let entry = match entry_from_path(&abs, part.to_string()) {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(e) => {
+                        unreadable.insert(parent.clone(), (e.kind(), unreadable_entry(part.as_ref(), &e)));
+                        break;
+                    }
+                };
                 if entry.kind == EntryKind::Dir {
                     dirs.entry(child.clone()).or_default();
                 }

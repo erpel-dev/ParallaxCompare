@@ -125,10 +125,14 @@ impl<'a> Iterator for JsonTokens<'a> {
 
 /// Whether two JSON files hold the same data, whatever their formatting and key
 /// order; `None` when one is not JSON. Numbers count with every digit (and `1` is
-/// not `1.0`), although values of 64 bits cannot tell them apart.
+/// not `1.0`), although values of 64 bits cannot tell them apart. Files where an
+/// object has a key twice are not the same as any other: values keep one of them.
 pub fn same_json(left: &[u8], right: &[u8]) -> Option<bool> {
     let parse = |data: &[u8]| serde_json::from_slice::<serde_json::Value>(data).ok();
     if parse(left)? != parse(right)? {
+        return Some(false);
+    }
+    if [left, right].into_iter().any(has_repeated_key) {
         return Some(false);
     }
     // The values have the same types at each place, so numbers turned into strings
@@ -137,11 +141,43 @@ pub fn same_json(left: &[u8], right: &[u8]) -> Option<bool> {
     if [left, right].into_iter().any(has_long_number) { Some(exact(left)? == exact(right)?) } else { Some(true) }
 }
 
-/// Whether a number has more digits than a 64-bit float surely keeps, or an
-/// exponent that may be out of its range.
+/// Whether a number has more digits than a 64-bit float surely keeps, an exponent
+/// that may be out of its range, or a sign that a zero does not show.
 fn has_long_number(data: &[u8]) -> bool {
-    std::str::from_utf8(data)
-        .is_ok_and(|text| JsonTokens { text, at: 0 }.any(|t| is_number(t) && (t.len() > 15 || t.contains(['e', 'E']))))
+    std::str::from_utf8(data).is_ok_and(|text| {
+        JsonTokens { text, at: 0 }
+            .any(|t| is_number(t) && (t.len() > 15 || t.contains(['e', 'E']) || t.starts_with("-0")))
+    })
+}
+
+fn has_repeated_key(data: &[u8]) -> bool {
+    use std::borrow::Cow;
+    let Ok(text) = std::str::from_utf8(data) else { return false };
+    // The keys seen in each open object; an array has none.
+    let mut open: Vec<Option<std::collections::HashSet<Cow<str>>>> = Vec::new();
+    let mut last = "";
+    for token in (JsonTokens { text, at: 0 }) {
+        match token {
+            "{" => open.push(Some(Default::default())),
+            "[" => open.push(None),
+            "}" | "]" => drop(open.pop()),
+            ":" => {
+                // Two spellings of a key are the same key.
+                let key = match last.contains('\\') {
+                    true => {
+                        serde_json::from_str::<String>(last).map_or(Cow::Borrowed(last), |k| format!("\"{k}\"").into())
+                    }
+                    false => Cow::Borrowed(last),
+                };
+                if open.last_mut().and_then(Option::as_mut).is_some_and(|keys| !keys.insert(key)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        last = token;
+    }
+    false
 }
 
 fn is_number(token: &str) -> bool {
@@ -196,6 +232,10 @@ mod tests {
         assert_eq!(same("[1]", "[\"1\"]"), Some(false));
         assert_eq!(same("[1e3,1.0]", "[1000.0,1.0]"), Some(true));
         assert_eq!(same("[1", "[1"), None);
+        assert_eq!(same("[0.0]", "[-0.0]"), same("[0.0,1e9]", "[-0.0,1e9]"));
+        assert_eq!(same(r#"{"x":0,"x":2}"#, r#"{"x":1,"x":2}"#), Some(false));
+        assert_eq!(same(r#"{"x":0,"\u0078":2}"#, r#"{"x":2}"#), Some(false));
+        assert_eq!(same(r#"[{"x":1},{"x":{"x":1}}]"#, r#"[ {"x":1}, {"x":{"x":1}} ]"#), Some(true));
     }
 
     /// Indentation must not make gigabytes out of a small file of many levels.

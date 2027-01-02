@@ -23,36 +23,58 @@ pub fn text(data: &[u8]) -> Result<String> {
 /// rectangle, and an allocation that fails ends the process.
 fn sheet_sizes_fit(data: &[u8]) -> Result<bool> {
     use std::io::Read;
-    const MAX_ROWS: u32 = 65_536;
-    const MAX_COLUMNS: u32 = 256;
     // This also refuses a file whose sector table loops, which calamine would follow
     // until the memory is full.
     let mut file = cfb::CompoundFile::open(Cursor::new(data)).map_err(|e| Error::Unsupported(format!(".xls: {e}")))?;
     let mut stream = Vec::new();
     for name in ["/Workbook", "/Book"] {
         if let Ok(s) = file.open_stream(name) {
-            // As much as there is: what cannot be read is the reader's to report.
-            let _ = s.take(data.len() as u64).read_to_end(&mut stream);
+            let read = s.take(data.len() as u64).read_to_end(&mut stream);
+            read.map_err(|e| Error::Unsupported(format!(".xls: {e}")))?;
             break;
         }
     }
     // Sheets are read from where their BOUNDSHEET record says, which in a damaged
     // file can be anywhere in the stream.
-    let sheets = records(&stream).filter(|&(kind, _)| kind == 0x0085).filter_map(|(_, r)| r.first_chunk::<4>());
+    let globals = records(&stream).take_while(|&(kind, _)| kind != EOF);
+    let sheets = globals.filter(|&(kind, _)| kind == 0x0085).filter_map(|(_, r)| r.first_chunk::<4>());
     Ok(sheets.map(|at| u32::from_le_bytes(*at) as usize).all(|at| {
-        records(stream.get(at..).unwrap_or_default()).all(|(kind, r)| {
-            let short = |at: usize| u32::from(u16::from_le_bytes([r[at], r[at + 1]]));
-            let long = |at: usize| short(at) | short(at + 2) << 16;
-            match (kind, r.len()) {
-                (0x0200, 10) => short(0) <= short(2) && short(6) <= MAX_COLUMNS,
-                (0x0200, 14 | 16) => long(0) <= long(4) && long(4) <= MAX_ROWS && short(10) <= MAX_COLUMNS,
-                // Cells: FORMULA, MULRK, RSTRING, LABELSST, NUMBER, LABEL, BOOLERR and RK,
-                // each with its row and (first) column.
-                (0x0006 | 0x00BD | 0x00D6 | 0x00FD | 0x0203 | 0x0204 | 0x0205 | 0x027E, 4..) => short(2) < MAX_COLUMNS,
-                _ => true,
+        // Up to the end of the sheet, without what is embedded in it: the numbers of
+        // a chart are records like those of cells. As calamine reads it.
+        let (mut embedded, mut in_sheet) = (0u32, false);
+        for (kind, r) in records(stream.get(at..).unwrap_or_default()) {
+            match kind {
+                BOF if in_sheet => embedded += 1,
+                BOF => in_sheet = true,
+                EOF if embedded == 0 => break,
+                EOF => embedded -= 1,
+                _ if embedded == 0 && !fits(kind, r) => return false,
+                _ => {}
             }
-        })
+        }
+        true
     }))
+}
+
+const BOF: u16 = 0x0809;
+const EOF: u16 = 0x000A;
+
+/// Whether a record of a sheet stays within the rows and columns the format has.
+fn fits(kind: u16, r: &[u8]) -> bool {
+    const MAX_ROWS: u32 = 65_536;
+    const MAX_COLUMNS: u32 = 256;
+    let short = |at: usize| u32::from(u16::from_le_bytes([r[at], r[at + 1]]));
+    let long = |at: usize| short(at) | short(at + 2) << 16;
+    match (kind, r.len()) {
+        (0x0200, 10) => short(0) <= short(2) && short(6) <= MAX_COLUMNS,
+        (0x0200, 14 | 16) => long(0) <= long(4) && long(4) <= MAX_ROWS && short(10) <= MAX_COLUMNS,
+        // MULRK: a row, its first column, 6 bytes per cell, and the last column.
+        (0x00BD, len @ 6..) => short(2) + (len as u32 - 6) / 6 <= MAX_COLUMNS && short(len - 2) < MAX_COLUMNS,
+        // Other cells: FORMULA, RSTRING, LABELSST, NUMBER, LABEL, BOOLERR and RK,
+        // each with its row and column.
+        (0x0006 | 0x00D6 | 0x00FD | 0x0203 | 0x0204 | 0x0205 | 0x027E, 4..) => short(2) < MAX_COLUMNS,
+        _ => true,
+    }
 }
 
 /// The records of a BIFF stream, with their type, up to one that is cut.
@@ -182,6 +204,44 @@ mod tests {
             bad[at + 4..at + 8].copy_from_slice(&end.to_le_bytes());
             bad[at + 10..at + 12].copy_from_slice(&columns.to_le_bytes());
             assert!(text(&bad).unwrap_err().to_string().contains("larger than"), "{first} {end} {columns}");
+        }
+    }
+
+    /// The numbers of an embedded chart are no cells, and neither is what follows a sheet.
+    #[test]
+    fn only_the_cells_of_a_sheet_count() {
+        let record =
+            |kind: u16, data: &[u8]| [&kind.to_le_bytes()[..], &(data.len() as u16).to_le_bytes(), data].concat();
+        let number = record(0x0203, &[0, 0, 0xF4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let (bof, eof) = (record(BOF, &[0; 16]), record(EOF, &[]));
+        let book = |sheet: &[Vec<u8>]| {
+            let globals = [bof.clone(), record(0x0085, &(20u32 + 8 + 4).to_le_bytes()), eof.clone()].concat();
+            let stream = [globals, sheet.concat()].concat();
+            let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+            std::io::Write::write_all(&mut file.create_stream("/Workbook").unwrap(), &stream).unwrap();
+            file.into_inner().into_inner()
+        };
+        let fits = |sheet: &[Vec<u8>]| sheet_sizes_fit(&book(sheet)).unwrap();
+        let n = || number.clone();
+        assert!(!fits(&[bof.clone(), n(), eof.clone()]), "a cell in column 500");
+        assert!(fits(&[bof.clone(), bof.clone(), n(), eof.clone(), eof.clone()]), "in a chart");
+        assert!(fits(&[bof.clone(), eof.clone(), bof.clone(), n(), eof.clone()]), "after the sheet");
+        assert!(!fits(&[bof.clone(), bof.clone(), eof.clone(), n(), eof.clone()]), "after a chart");
+    }
+
+    /// A sheet's rows of numbers: as many cells as the record is long.
+    #[test]
+    fn rows_of_numbers_end_within_the_sheet() {
+        let good: &[u8] = include_bytes!("../../tests/fixtures/legacy-office/xls-workbook.xls");
+        let at = good.windows(4).position(|w| w == [0x00, 0x02, 14, 0]).expect("a DIMENSIONS record");
+        // In its place, a MULRK record of the same 14 bytes: one cell, in the last
+        // column or, by its first or its last column, past it.
+        for (first, last, fits) in [(255u16, 255u16, true), (256, 256, false), (0, 999, false)] {
+            let mut file = good.to_vec();
+            file[at..at + 2].copy_from_slice(&0x00BDu16.to_le_bytes());
+            file[at + 4 + 2..at + 4 + 4].copy_from_slice(&first.to_le_bytes());
+            file[at + 4 + 12..at + 4 + 14].copy_from_slice(&last.to_le_bytes());
+            assert_eq!(sheet_sizes_fit(&file).unwrap(), fits, "{first} {last}");
         }
     }
 

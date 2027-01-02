@@ -5,7 +5,7 @@
 //! v1 → v3, pnpm 8 → 9). The "Dependencies" view reduces each file to one line per
 //! package and version, sorted and without duplicates, with the source only when it
 //! is not the ecosystem's default registry (a git checkout, a local path, another
-//! registry), and the start of its hash. So an update shows as one changed line
+//! registry), and its hash. So an update shows as one changed line
 //! (`chalk 4.1.1  [sha512-…]` → `chalk 4.1.2  [sha512-…]`), a re-generated lockfile
 //! with the same packages shows no change at all, and a package that was replaced
 //! under the same version does.
@@ -80,26 +80,19 @@ impl Package {
     }
 }
 
-/// The hashes that pin a package's contents, short enough to read: the start of a
-/// single one, or for several (one per file of a Python package) their number and
-/// a hash over all of them. What is kept of it is too long to find another package
-/// with the same.
+/// The hashes that pin a package's contents: a single one as it is, several (one per
+/// file of a Python package) as their number and the SHA-256 over all of them. In
+/// full, as two packages are the same only when all of it is.
 fn fingerprint(hashes: impl IntoIterator<Item = String>) -> Option<String> {
     use sha2::{Digest, Sha256};
-    const SHOWN: usize = 28;
     let hashes: std::collections::BTreeSet<String> = hashes.into_iter().filter(|h| !h.is_empty()).collect();
-    match hashes.len() {
-        0 => None,
-        1 => hashes.into_iter().next().map(|hash| match hash.char_indices().nth(SHOWN) {
-            Some((end, _)) => format!("{}…", &hash[..end]),
-            None => hash,
-        }),
-        n => {
-            let all = Sha256::digest(hashes.into_iter().collect::<Vec<_>>().join("\n"));
-            let short: String = all.iter().take(10).map(|b| format!("{b:02x}")).collect();
-            Some(format!("{n} hashes: {short}…"))
-        }
+    if hashes.len() < 2 {
+        return hashes.into_iter().next();
     }
+    let n = hashes.len();
+    let all = Sha256::digest(hashes.into_iter().collect::<Vec<_>>().join("\n"));
+    let hex: String = all.iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("{n} hashes, sha256:{hex}"))
 }
 
 /// One line per package and version, sorted, with a header of counts.
@@ -285,7 +278,7 @@ fn yarn(text: &str) -> Result<(String, Vec<Package>)> {
                 Some((url, hash)) => (Some(url), hash.to_string()),
                 None => (None, String::new()),
             };
-            out.push(pkg(name, version, npm_source(url)).hashed([integrity.unwrap_or(hash)]));
+            out.push(pkg(name, version, npm_source(url)).hashed([integrity.unwrap_or_default(), hash]));
         }
     };
     for line in text.lines() {
@@ -386,8 +379,18 @@ struct CargoPackage {
     checksum: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CargoMetadata {
+    #[serde(default)]
+    metadata: BTreeMap<String, toml::Value>,
+}
+
 fn cargo(text: &str) -> Result<Vec<Package>> {
     let lock: TomlLock<CargoPackage> = toml::from_str(text).map_err(|e| bad(e.message()))?;
+    // Cargo before 1.41 keeps the checksums in a table of their own, as
+    // `"checksum serde 1.0.0 (registry+https://…)" = "…"`.
+    let old: Option<CargoMetadata> = toml::from_str(text).ok();
+    let old = old.map(|o| o.metadata).unwrap_or_default();
     Ok(lock
         .package
         .into_iter()
@@ -399,7 +402,11 @@ fn cargo(text: &str) -> Result<Vec<Package>> {
                 Some(s) => Some(s.to_string()),
                 None => Some("path".to_string()),
             };
-            pkg(p.name, p.version, source).hashed(p.checksum)
+            let checksum = p.checksum.or_else(|| {
+                let key = format!("checksum {} {} ({})", p.name, p.version, p.source.as_deref()?);
+                old.get(&key)?.as_str().filter(|sum| *sum != "<none>").map(str::to_string)
+            });
+            pkg(p.name, p.version, source).hashed(checksum)
         })
         .collect())
 }
@@ -435,7 +442,7 @@ struct PoetryMetadata {
 fn poetry(text: &str) -> Result<Vec<Package>> {
     let lock: TomlLock<PoetryPackage> = toml::from_str(text).map_err(|e| bad(e.message()))?;
     let old: Option<PoetryFiles> = toml::from_str(text).ok();
-    let mut old = old.and_then(|o| o.metadata).map(|m| m.files).unwrap_or_default();
+    let old = old.and_then(|o| o.metadata).map(|m| m.files).unwrap_or_default();
     Ok(lock
         .package
         .into_iter()
@@ -450,8 +457,10 @@ fn poetry(text: &str) -> Result<Vec<Package>> {
                 }
                 s
             });
-            let files = old.remove(&p.name).unwrap_or_default().into_iter().chain(p.files);
-            pkg(p.name, p.version, source).hashed(files.map(|f| f.hash))
+            // By name only: of two versions of a package, both have the files of both.
+            let files = old.get(&p.name).into_iter().flatten().chain(&p.files);
+            let hashes: Vec<String> = files.map(|f| f.hash.clone()).collect();
+            pkg(p.name, p.version, source).hashed(hashes)
         })
         .collect())
 }
@@ -558,8 +567,7 @@ fn composer(data: &[u8]) -> Result<Vec<Package>> {
             // Releases are pinned by their commit as well: a tag can be moved.
             let places = [p.source, p.dist].into_iter().flatten().collect::<Vec<_>>();
             let commit = places.iter().find_map(|s| s.reference.clone());
-            let sums = places.into_iter().filter_map(|s| s.shasum);
-            let hashes: Vec<String> = sums.chain(commit.clone()).collect();
+            let hashes: Vec<String> = places.into_iter().flat_map(|s| [s.shasum, s.reference]).flatten().collect();
             // A branch (`dev-main`) is shown with its commit.
             let commit = commit.filter(|_| p.version.starts_with("dev-"));
             let version = match commit {
@@ -797,7 +805,26 @@ mod tests {
             ),
             ("go.sum", "a v1 h1:x\na v1/go.mod h1:y\n".into(), "a v1 h1:x\na v1/go.mod h1:z\n".into()),
         ];
-        for (name, a, b) in &cases {
+        let cargo = |sum: &str| {
+            let source = "registry+https://github.com/rust-lang/crates.io-index";
+            let package = format!("[[package]]\nname = \"ms\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n");
+            let old = format!("{package}\n[metadata]\n\"checksum ms 1.0.0 ({source})\" = \"{sum}\"\n");
+            (old, format!("{package}checksum = \"{sum}\"\n"))
+        };
+        // The last digit of a long hash counts, and a checksum may be in either place.
+        let sums = ["a".repeat(64), "a".repeat(63) + "b"].map(|sum| cargo(&sum));
+        assert_eq!(same_packages("Cargo.lock", sums[0].0.as_bytes(), sums[0].1.as_bytes()), Some(true));
+        let composer = |dist: &str| {
+            format!(
+                r#"{{"packages":[{{"name":"a/b","version":"1.0","source":{{"reference":"c1"}},"dist":{{"reference":"{dist}"}}}}]}}"#
+            )
+        };
+        let cases = cases.into_iter().chain([
+            ("Cargo.lock", sums[0].0.clone(), sums[1].0.clone()),
+            ("Cargo.lock", sums[0].1.clone(), sums[1].1.clone()),
+            ("composer.lock", composer("c1"), composer("c2")),
+        ]);
+        for (name, a, b) in &cases.collect::<Vec<_>>() {
             assert_eq!(same_packages(name, a.as_bytes(), a.as_bytes()), Some(true), "{name}");
             assert_eq!(same_packages(name, a.as_bytes(), b.as_bytes()), Some(false), "{name}");
             let (va, vb) = (dependencies(name, a.as_bytes()).unwrap(), dependencies(name, b.as_bytes()).unwrap());
@@ -822,7 +849,9 @@ mod tests {
                 at += text[at..].find("sha256:").unwrap() + "sha256:".len();
             }
             let mut other = data.to_vec();
-            other[at + 1] = if other[at + 1] == b'0' { b'1' } else { b'0' };
+            // The last digit: nothing of a hash may be left out.
+            at += data[at..].iter().position(|c| !c.is_ascii_alphanumeric() && !b"+/".contains(c)).unwrap() - 1;
+            other[at] = if other[at] == b'0' { b'1' } else { b'0' };
             assert_eq!(same_packages(name, data, &other), Some(false), "{name}");
         }
     }

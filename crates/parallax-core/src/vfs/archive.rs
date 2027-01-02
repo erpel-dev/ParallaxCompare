@@ -53,6 +53,10 @@ pub fn detect_format(name: &str) -> Option<ArchiveFormat> {
     })
 }
 
+/// The folder that entries are listed below whose names lead out of the archive.
+const OUTSIDE: &str = "(..)";
+const LEADS_OUT: &str = "its name leads out of the archive";
+
 /// Directory index shared by all formats.
 #[derive(Default)]
 struct Index {
@@ -111,13 +115,16 @@ impl Index {
 
     /// Lists an entry whose name leads out of the archive (`../x`) as `(..)/x`. It is
     /// never read or written: left out, a difference in it would go unseen.
-    fn refuse_name(&mut self, name: &str, size: u64, mtime: Option<i64>) {
+    fn refuse_name(&mut self, name: &str, size: u64, is_dir: bool) {
         let parts: Vec<&str> = name
             .split(['/', '\\'])
             .filter(|part| !matches!(*part, "" | "."))
-            .map(|part| if part == ".." { "(..)" } else { part })
+            .map(|part| if part == ".." { OUTSIDE } else { part })
             .collect();
-        self.refuse(&parts.join("/"), size, mtime, "its name leads out of the archive");
+        match is_dir {
+            true => self.ensure_dir(&parts.join("/"), None),
+            false => self.refuse(&parts.join("/"), size, None, LEADS_OUT),
+        }
     }
 
     fn refuse(&mut self, path: &str, size: u64, mtime: Option<i64>, why: &'static str) {
@@ -473,9 +480,7 @@ fn open_zip(data: ArchiveData, index: &mut Index) -> Result<Backend> {
         let file = archive.by_index_data(i).map_err(Error::archive)?;
         let Ok(name) = file.name() else { continue };
         let Some(path) = normalize(&name) else {
-            if !file.is_dir() {
-                index.refuse_name(&name, file.size(), None);
-            }
+            index.refuse_name(&name, file.size(), file.is_dir());
             continue;
         };
         if path.is_empty() {
@@ -536,8 +541,8 @@ fn open_7z(data: ArchiveData, index: &mut Index, label: &str) -> Result<Backend>
     let mut index_of = HashMap::new();
     for (i, file) in archive.files.iter().enumerate() {
         let Some(path) = normalize(&file.name) else {
-            if !file.is_directory && !file.is_anti_item {
-                index.refuse_name(&file.name, file.size, None);
+            if !file.is_anti_item {
+                index.refuse_name(&file.name, file.size, file.is_directory);
             }
             continue;
         };
@@ -619,9 +624,7 @@ fn open_tar(data: ArchiveData, format: ArchiveFormat, index: &mut Index) -> Resu
         let mut entry = entry.map_err(Error::archive)?;
         let Some(name) = entry.path().ok().map(|p| p.to_string_lossy().into_owned()) else { continue };
         let Some(path) = normalize(&name) else {
-            if !entry.header().entry_type().is_dir() {
-                index.refuse_name(&name, entry.size(), None);
-            }
+            index.refuse_name(&name, entry.size(), entry.header().entry_type().is_dir());
             continue;
         };
         if path.is_empty() {

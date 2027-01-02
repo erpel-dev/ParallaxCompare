@@ -436,7 +436,7 @@ impl GitTreeFs {
     }
 
     fn tree_at<'r>(&self, repo: &'r gix::Repository, dir: &str) -> Result<gix::Tree<'r>> {
-        crate::vfs::check_rel(dir)?;
+        crate::vfs::check_tree_rel(dir)?;
         let root = repo.find_tree(self.tree).map_err(Error::git)?;
         if dir.is_empty() {
             return Ok(root);
@@ -491,7 +491,7 @@ impl Vfs for GitTreeFs {
     }
 
     fn stat(&self, path: &str) -> Result<Entry> {
-        crate::vfs::check_rel(path)?;
+        crate::vfs::check_tree_rel(path)?;
         if path.is_empty() {
             let mut root = root_entry();
             root.quick_id = Some(QuickId::GitOid(self.tree));
@@ -509,7 +509,7 @@ impl Vfs for GitTreeFs {
     }
 
     fn read(&self, path: &str) -> Result<Data> {
-        crate::vfs::check_rel(path)?;
+        crate::vfs::check_tree_rel(path)?;
         self.repo.with(|repo| {
             let root = repo.find_tree(self.tree).map_err(Error::git)?;
             let entry = root
@@ -618,7 +618,7 @@ impl GitIndexFs {
     }
 
     fn find(&self, path: &str) -> Result<(GitEntryKind, ObjectId)> {
-        crate::vfs::check_rel(path)?;
+        crate::vfs::check_tree_rel(path)?;
         let (parent, name) = split_parent(path);
         self.dirs
             .get(parent)
@@ -649,7 +649,7 @@ impl Vfs for GitIndexFs {
     }
 
     fn list(&self, dir: &str) -> Result<Vec<Entry>> {
-        crate::vfs::check_rel(dir)?;
+        crate::vfs::check_tree_rel(dir)?;
         let list = self.dirs.get(dir).ok_or_else(|| Error::NotFound(dir.to_string()))?;
         if let Some(name) = self.unusable.get(dir) {
             return Err(Error::Unsupported(name.clone()));

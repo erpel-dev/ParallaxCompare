@@ -342,11 +342,10 @@ fn pattern_set(patterns: Vec<String>, insensitive: bool) -> Result<RegexSet> {
 /// `./build`, as shells complete it, name the same entry as `build`.
 fn folder_pattern(pattern: &str) -> &str {
     let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-    match pattern.trim_end_matches('/') {
-        // `/` alone, or a trailing separator that is escaped.
-        trimmed if trimmed.ends_with('\\') => pattern,
-        trimmed => trimmed,
-    }
+    let trimmed = pattern.trim_end_matches('/');
+    // An odd number of backslashes escapes the separator after them.
+    let backslashes = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
+    if backslashes % 2 == 1 { pattern } else { trimmed }
 }
 
 /// Include patterns: those without `/` match names, the others relative paths.
@@ -403,7 +402,8 @@ impl Excludes {
         let (mut anywhere, mut from_root) = (Vec::new(), Vec::new());
         for pattern in patterns.iter().map(|p| folder_pattern(p)).filter(|p| !p.is_empty()) {
             match pattern.strip_prefix('/') {
-                Some(rest) => from_root.push(glob_regex(rest, false)?),
+                // A path from the top, where `*` stays within one folder.
+                Some(rest) => from_root.push(glob_regex(rest, true)?),
                 None => anywhere.push(glob_regex(pattern, false)?),
             }
         }
@@ -1468,6 +1468,9 @@ mod tests {
             assert!(excludes(pattern).covers("build/out.o"), "{pattern}");
             assert!(!excludes(pattern).covers("lib/build/out.o"), "only at the top: {pattern}");
         }
+        assert!(excludes("/*.log").covers("a.log") && !excludes("/*.log").covers("sub/b.log"));
+        assert!(excludes("/lib/**").covers("lib/a/b"));
+        assert!(excludes(r"a\\/").covers(r"a\/f"), "a folder named with a backslash");
         assert!(excludes("lib/build/").covers("lib/build/out.o"));
         assert!(!excludes("/").covers("a"));
         let includes = |p: &str| Includes::new(&[p.to_string()]).unwrap();

@@ -2452,10 +2452,13 @@ fn a_damaged_file_does_not_end_the_comparison() {
 fn git_names_with_a_backslash_are_compared() {
     let dir = make_repo();
     let repo = dir.path();
-    write(repo, &[("sub/a\\b.sh", "old"), ("sub/\\lead", "old"), ("sub/same.txt", "s")]);
+    write(
+        repo,
+        &[("sub/a\\b.sh", "old"), ("sub/\\lead", "old"), ("sub/same.txt", "s"), ("\\top", "old"), ("x\\..\\y", "old")],
+    );
     git(repo, &["add", "-A"]);
     git(repo, &["commit", "-qm", "names"]);
-    write(repo, &[("sub/a\\b.sh", "new")]);
+    write(repo, &[("sub/a\\b.sh", "new"), ("\\top", "new"), ("x\\..\\y", "new")]);
     git(repo, &["add", "-A"]);
     let at = |rev: &str| format!("{}@{rev}", repo.display());
     let opts = CompareOptions::default();
@@ -2464,6 +2467,8 @@ fn git_names_with_a_backslash_are_compared() {
     git(repo, &["commit", "-qm", "change"]);
     let list = statuses(&at("HEAD~1"), &at("HEAD"), &opts);
     assert_eq!(status_of(&list, "sub/a\\b.sh"), Status::Different);
+    assert_eq!(status_of(&list, "\\top"), Status::Different);
+    assert_eq!(status_of(&list, "x\\..\\y"), Status::Different);
     assert_eq!(status_of(&list, "sub/\\lead"), Status::Same);
     assert_eq!(status_of(&list, "sub/same.txt"), Status::Same);
     let clean = statuses(&at("HEAD"), &repo.display().to_string(), &opts);
@@ -2524,6 +2529,9 @@ fn archive_entries_that_cannot_be_compared_are_errors() {
         add("ok", tar::EntryType::Regular, b"1");
         add("../up", tar::EntryType::Regular, evil.as_bytes());
         add("dev/null", tar::EntryType::Char, b"");
+        if evil == "1" {
+            add("../dir/", tar::EntryType::Directory, b"");
+        }
         let path = dir.path().join(name);
         fs::write(&path, builder.into_inner().unwrap()).unwrap();
         path.display().to_string()
@@ -2532,10 +2540,14 @@ fn archive_entries_that_cannot_be_compared_are_errors() {
     assert_eq!(status_of(&list, "ok"), Status::Same);
     assert_eq!(status_of(&list, "(..)/up"), Status::Error);
     assert_eq!(status_of(&list, "dev/null"), Status::Error);
+    assert_eq!(status_of(&list, "(..)/dir"), Status::LeftOnly);
     let zip = dir.path().join("a.zip");
     fs::write(&zip, zip_bytes(&[("ok", "1"), ("../up", "1")])).unwrap();
     let source = SourceSpec::parse(&zip.display().to_string()).open(SourceOptions::default()).unwrap();
     assert!(source.vfs.read(&source.path("(..)/up")).is_err());
+    let before = fs::read(&zip).unwrap();
+    assert!(delete(&source, "(..)/up").is_err() && delete(&source, "(..)").is_err(), "nothing would happen");
+    assert_eq!(fs::read(&zip).unwrap(), before);
 }
 
 /// Rewriting a tar keeps the extended attributes of the entries that stay.
@@ -2570,4 +2582,38 @@ fn tar_rewrite_keeps_extended_attributes() {
     }
     let kept = vec![("SCHILY.xattr.user.k".to_string(), b"v\x00w".to_vec())];
     assert_eq!(seen, [("keep".to_string(), kept), ("n".repeat(150), Vec::new())]);
+}
+
+/// The header that `git archive` writes the commit into, and attributes for all
+/// entries, survive a rewrite.
+#[test]
+fn tar_rewrite_keeps_global_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.tar");
+    let record = b"52 comment=0123456789012345678901234567890123456789\n";
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut global = tar::Header::new_ustar();
+    global.set_path("pax_global_header").unwrap();
+    global.set_entry_type(tar::EntryType::XGlobalHeader);
+    global.set_size(record.len() as u64);
+    global.set_cksum();
+    builder.append(&global, &record[..]).unwrap();
+    for name in ["keep", "gone"] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        builder.append_data(&mut header, name, &b"1"[..]).unwrap();
+    }
+    fs::write(&path, builder.into_inner().unwrap()).unwrap();
+    let source = SourceSpec::parse(&path.display().to_string()).open(SourceOptions::default()).unwrap();
+    assert_eq!(source.vfs.list(&source.path("")).unwrap().len(), 2, "the header is no file");
+    delete(&source, "gone").unwrap();
+    let mut archive = tar::Archive::new(fs::File::open(&path).unwrap());
+    let mut entries = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+        entries.push((entry.header().entry_type(), data));
+    }
+    assert_eq!(entries, [(tar::EntryType::XGlobalHeader, record.to_vec()), (tar::EntryType::Regular, b"1".to_vec())]);
 }
