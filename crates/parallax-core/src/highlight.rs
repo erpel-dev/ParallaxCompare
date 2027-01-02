@@ -70,6 +70,10 @@ const XML_EXTENSIONS: &[&str] = &[
     "vcxproj", "xlf", "wsdl", "kml", "gpx", "xmi", "uml", "aird", "launch", "mwe", "oaw", "xml",
 ];
 
+/// The extensions and file names the bundled XML grammar lists itself (a test
+/// checks that they are these).
+const XML_GRAMMAR_NAMES: &[&str] = &["xml", "xsd", "xslt", "tld", "dtml", "rng", "rss", "opml", "svg", "xaml"];
+
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(|| {
     let mut builder = two_face::syntax::extra_newlines().into_builder();
     for source in CUSTOM_SYNTAXES {
@@ -118,9 +122,14 @@ pub fn detect_syntax(path: &str, first_line: &str) -> Option<&'static SyntaxRefe
         .filter(|s| s.name != "Plain Text")
 }
 
-/// Whether a file name denotes XML, including dialects like ARXML or ODX.
+/// Whether a file name denotes XML, including dialects like ARXML or ODX. Answered
+/// without the grammars, which take a quarter of a second to load: a comparison of
+/// two small files needs nothing else of them.
 pub fn is_xml_name(path: &str) -> bool {
-    detect_syntax(path, "").is_some_and(|s| s.name == "XML")
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    XML_EXTENSIONS.iter().chain(XML_GRAMMAR_NAMES).any(|e| ext.eq_ignore_ascii_case(e))
+        || XML_GRAMMAR_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
 /// The grammar for text produced by the content views.
@@ -503,6 +512,19 @@ impl DocHighlighter {
 mod tests {
     use super::*;
     use crate::text::decode;
+
+    /// The names are listed here so that asking does not load the grammars: they
+    /// have to be those the grammars say.
+    #[test]
+    fn xml_names_are_those_of_the_grammar() {
+        let by_grammar = |name: &str| detect_syntax(name, "").is_some_and(|s| s.name == "XML");
+        let listed = SYNTAXES.syntaxes().iter().flat_map(|s| s.file_extensions.iter().map(String::as_str));
+        for ext in listed.chain(XML_EXTENSIONS.iter().copied()).chain(["txt", "XML", "Arxml", "zzz"]) {
+            for name in [ext.to_string(), format!("a.{ext}"), format!("dir.xml/a.{ext}")] {
+                assert_eq!(is_xml_name(&name), by_grammar(&name), "{name}");
+            }
+        }
+    }
 
     #[test]
     fn detects_common_languages() {

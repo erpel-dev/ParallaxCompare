@@ -54,9 +54,9 @@ impl LocalFs {
 
     /// The path of `rel` below the root, or `None` when `rel` names something
     /// outside the tree. Every lookup and write goes through here, so a path that
-    /// escaped would have to get past `check_rel` first.
+    /// escaped would have to get past `check_tree_rel` first.
     fn abs(&self, path: &str) -> Option<PathBuf> {
-        crate::vfs::check_rel(path).ok()?;
+        crate::vfs::check_tree_rel(path).ok()?;
         let mut p = self.root.clone();
         p.extend(path.split('/').filter(|part| !part.is_empty() && *part != "."));
         Some(p)
@@ -93,7 +93,7 @@ fn snapshot_of(root: &Path, index: &IndexInfo, mark_ignored: bool) -> Snapshot {
     let mut snapshot = Snapshot::default();
     snapshot.dirs.insert(String::new(), Vec::new());
     snapshot.insert(walk(root, root, None, index));
-    add_tracked(root, &mut snapshot.dirs, &index.paths);
+    add_tracked(root, &mut snapshot, &index.paths);
     if mark_ignored {
         let dirs: Vec<String> = snapshot.dirs.keys().cloned().collect();
         add_ignored(root, &mut snapshot, dirs);
@@ -121,9 +121,14 @@ fn add_ignored(root: &Path, snapshot: &mut Snapshot, dirs: Vec<String>) {
             if name == ".git" || present.contains(&name) {
                 continue;
             }
-            if let Some(mut entry) = entry_from_path(&dent.path(), name) {
-                entry.ignored = true;
-                listed.push(entry);
+            match entry_from_path(&dent.path(), name) {
+                Ok(Some(entry)) => listed.push(Entry { ignored: true, ..entry }),
+                Ok(None) => {}
+                Err(e) => {
+                    let error = (e.kind(), unreadable_entry(&dent.file_name(), &e));
+                    snapshot.unreadable.insert(dir.clone(), error);
+                    break;
+                }
             }
         }
     }
@@ -197,10 +202,18 @@ fn walk(root: &Path, start: &Path, max_depth: Option<usize>, index: &IndexInfo) 
                 found.lock().errors.push((parent, std::io::ErrorKind::InvalidData, unusable_name(dent.file_name())));
                 return ignore::WalkState::Skip;
             };
-            if let Some((mut entry, meta)) = entry_and_meta(dent.path(), name) {
-                let rel = path_to_rel(rel);
-                entry.quick_id = index.clean_id(&rel, &meta).map(QuickId::GitOid);
-                found.lock().entries.push((rel, entry));
+            match entry_and_meta(dent.path(), name) {
+                Ok(Some((mut entry, meta))) => {
+                    let rel = path_to_rel(rel);
+                    entry.quick_id = index.clean_id(&rel, &meta).map(QuickId::GitOid);
+                    found.lock().entries.push((rel, entry));
+                }
+                Ok(None) => {}
+                // Left out, the entry would make its folder look complete.
+                Err(e) => {
+                    let parent = rel.parent().map(path_to_rel).unwrap_or_default();
+                    found.lock().errors.push((parent, e.kind(), unreadable_entry(dent.file_name(), &e)));
+                }
             }
             ignore::WalkState::Continue
         })
@@ -218,7 +231,8 @@ fn insert_walked(dirs: &mut HashMap<String, Vec<Entry>>, walked: Vec<(String, En
 }
 
 /// Adds tracked files (and their folders) that ignore rules removed from the walk.
-fn add_tracked(root: &Path, dirs: &mut HashMap<String, Vec<Entry>>, tracked: &[String]) {
+fn add_tracked(root: &Path, snapshot: &mut Snapshot, tracked: &[String]) {
+    let Snapshot { dirs, unreadable } = snapshot;
     let mut present: HashSet<String> = HashSet::with_capacity(tracked.len());
     for (dir, entries) in dirs.iter() {
         for entry in entries {
@@ -236,7 +250,14 @@ fn add_tracked(root: &Path, dirs: &mut HashMap<String, Vec<Entry>>, tracked: &[S
             if !present.contains(&child) {
                 let mut abs = root.to_path_buf();
                 abs.extend(child.split('/'));
-                let Some(entry) = entry_from_path(&abs, part.to_string()) else { break };
+                let entry = match entry_from_path(&abs, part.to_string()) {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(e) => {
+                        unreadable.insert(parent.clone(), (e.kind(), unreadable_entry(part.as_ref(), &e)));
+                        break;
+                    }
+                };
                 if entry.kind == EntryKind::Dir {
                     dirs.entry(child.clone()).or_default();
                 }
@@ -260,18 +281,25 @@ fn to_unix(time: std::io::Result<SystemTime>) -> Option<i64> {
     })
 }
 
-fn entry_from_path(path: &Path, name: String) -> Option<Entry> {
-    entry_and_meta(path, name).map(|(entry, _)| entry)
+fn entry_from_path(path: &Path, name: String) -> std::io::Result<Option<Entry>> {
+    Ok(entry_and_meta(path, name)?.map(|(entry, _)| entry))
 }
 
-fn entry_and_meta(path: &Path, name: String) -> Option<(Entry, fs::Metadata)> {
+/// The entry at `path`, or `None` when there is nothing to list: it is gone, or a
+/// temporary file of this process. An error is an entry that exists but cannot be
+/// looked at, such as one whose path is longer than the system allows.
+fn entry_and_meta(path: &Path, name: String) -> std::io::Result<Option<(Entry, fs::Metadata)>> {
     // A write of this process in progress: not part of the folder yet. Those of
     // other processes, finished or cut off, are listed like any file: a
     // comparison never removes anything, and a leftover stays visible.
     if own_temp(&name) {
-        return None;
+        return Ok(None);
     }
-    let meta = fs::symlink_metadata(path).ok()?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     // Symlinks are not followed: like Git and tar, a link is compared by its target
     // path. Following them would also loop forever on links to a parent folder.
     let (kind, size) = if meta.file_type().is_symlink() {
@@ -289,7 +317,7 @@ fn entry_and_meta(path: &Path, name: String) -> Option<(Entry, fs::Metadata)> {
     };
     #[cfg(not(unix))]
     let mode = None;
-    Some((Entry { name, kind, size, mtime, quick_id: None, mode, ignored: false }, meta))
+    Ok(Some((Entry { name, kind, size, mtime, quick_id: None, mode, ignored: false }, meta)))
 }
 
 fn special_kind(kind: fs::FileType) -> &'static str {
@@ -381,6 +409,7 @@ impl Vfs for LocalFs {
         // Past the snapshot only for what is inside an ignored folder.
         let ignored = self.snapshot.is_some();
         entry_from_path(&abs, name.to_string())
+            .map_err(|e| Error::io(abs.display().to_string(), e))?
             .map(|e| Entry { ignored, ..e })
             .ok_or_else(|| Error::NotFound(path.to_string()))
     }
@@ -429,9 +458,11 @@ impl LocalFs {
                 let error = std::io::Error::new(std::io::ErrorKind::InvalidData, unusable_name(&dent.file_name()));
                 return Err(Error::io(abs.display().to_string(), error));
             };
-            if let Some(entry) = entry_from_path(&dent.path(), name) {
-                out.push(entry);
-            }
+            let entry = entry_from_path(&dent.path(), name).map_err(|e| {
+                let error = std::io::Error::new(e.kind(), unreadable_entry(&dent.file_name(), &e));
+                Error::io(abs.display().to_string(), error)
+            })?;
+            out.extend(entry);
         }
         Ok(out)
     }
@@ -522,7 +553,7 @@ impl LocalFs {
             .find(|(rel, _)| rel == path)
             .map(|(_, e)| e)
             .or_else(|| {
-                let on_disk = || entry_from_path(&path_abs, name.to_string());
+                let on_disk = || entry_from_path(&path_abs, name.to_string()).ok().flatten();
                 match was_listed {
                     Some(false) => on_disk(),
                     _ if self.mark_ignored && name != ".git" => on_disk().map(|e| Entry { ignored: true, ..e }),
@@ -622,6 +653,11 @@ pub(crate) fn replace_file_at(
 /// changed file would hide behind an unchanged one.
 fn unusable_name(name: &std::ffi::OsStr) -> String {
     format!("holds a name that is not valid UTF-8 ({}), so this folder is not compared", name.to_string_lossy())
+}
+
+/// Why a folder is not compared when one of its entries cannot be looked at.
+fn unreadable_entry(name: &std::ffi::OsStr, error: &std::io::Error) -> String {
+    format!("holds an entry that cannot be read ({}: {error}), so this folder is not compared", name.to_string_lossy())
 }
 
 /// Whether `name` is the temporary file of a write of this process

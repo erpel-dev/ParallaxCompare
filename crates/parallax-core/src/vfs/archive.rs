@@ -53,6 +53,15 @@ pub fn detect_format(name: &str) -> Option<ArchiveFormat> {
     })
 }
 
+/// The path an entry of this name is listed at: as it is, with `/` between folders,
+/// or with `(..)` for each `..` when the name leads out of the archive.
+fn listed_path(name: &str) -> String {
+    normalize(name).unwrap_or_else(|| {
+        let parts = name.split(['/', '\\']).filter(|part| !matches!(*part, "" | "."));
+        parts.map(|part| if part == ".." { "(..)" } else { part }).collect::<Vec<_>>().join("/")
+    })
+}
+
 /// Directory index shared by all formats.
 #[derive(Default)]
 struct Index {
@@ -64,6 +73,14 @@ struct Index {
     /// Paths that several entries share, with how many: extraction would keep
     /// the last, so the earlier ones would go unseen in a comparison.
     repeated: HashMap<String, u32>,
+    /// Entries that are listed but cannot be compared, with the reason.
+    refused: HashMap<String, &'static str>,
+    /// Listed paths of entries whose names lead out of the archive, and of ordinary
+    /// entries with a folder `(..)`: in both, a row stands for two entries.
+    outside: HashSet<String>,
+    named_alike: HashSet<String>,
+    /// Listed paths of entries whose names are not valid UTF-8.
+    unreadable_names: HashSet<String>,
 }
 
 impl Index {
@@ -105,6 +122,31 @@ impl Index {
             }
             prefix = dir;
         }
+    }
+
+    /// Lists an entry whose name leads out of the archive (`../x`) as `(..)/x`. It is
+    /// never read or written: left out, a difference in it would go unseen.
+    fn refuse_name(&mut self, name: &str, size: u64, is_dir: bool) {
+        let path = listed_path(name);
+        let why = "its name leads out of the archive";
+        if is_dir {
+            self.ensure_dir(&path, None);
+            self.refused.insert(path.clone(), why);
+        } else {
+            self.refuse(&path, size, None, why);
+        }
+        self.outside.insert(path);
+    }
+
+    fn note_ordinary(&mut self, path: &str) {
+        if path.contains("(..)") {
+            self.named_alike.insert(path.to_string());
+        }
+    }
+
+    fn refuse(&mut self, path: &str, size: u64, mtime: Option<i64>, why: &'static str) {
+        self.add_file(path, EntryKind::File, size, mtime, None, None);
+        self.refused.insert(path.to_string(), why);
     }
 
     /// Records that `n` entries share the file `path`, which [`add_file`](Self::add_file)
@@ -453,12 +495,15 @@ fn open_zip(data: ArchiveData, index: &mut Index) -> Result<Backend> {
     for i in 0..archive.len() {
         // Central metadata is sufficient; do not seek to every local member header.
         let file = archive.by_index_data(i).map_err(Error::archive)?;
-        let Some(path) = file.name().ok().and_then(|n| normalize(&n)) else {
+        let Ok(name) = file.name() else { continue };
+        let Some(path) = normalize(&name) else {
+            index.refuse_name(&name, file.size(), file.is_dir());
             continue;
         };
         if path.is_empty() {
             continue;
         }
+        index.note_ordinary(&path);
         let mtime = file.last_modified().map(|dt| {
             civil_to_unix(dt.year() as i64, dt.month() as i64, dt.day() as i64)
                 + dt.hour() as i64 * 3600
@@ -514,11 +559,15 @@ fn open_7z(data: ArchiveData, index: &mut Index, label: &str) -> Result<Backend>
     let mut index_of = HashMap::new();
     for (i, file) in archive.files.iter().enumerate() {
         let Some(path) = normalize(&file.name) else {
+            if !file.is_anti_item {
+                index.refuse_name(&file.name, file.size, file.is_directory);
+            }
             continue;
         };
         if path.is_empty() || file.is_anti_item {
             continue;
         }
+        index.note_ordinary(&path);
         let mtime = file.has_last_modified_date.then(|| {
             let time: std::time::SystemTime = file.last_modified_date.into();
             unix_secs(time)
@@ -592,12 +641,25 @@ fn open_tar(data: ArchiveData, format: ArchiveFormat, index: &mut Index) -> Resu
     let mut archive = tar::Archive::new(tar_reader(&data, format)?);
     for entry in archive.entries().map_err(Error::archive)? {
         let mut entry = entry.map_err(Error::archive)?;
-        let Some(path) = entry.path().ok().and_then(|p| normalize(&p.to_string_lossy())) else {
+        let (name, readable) = match std::str::from_utf8(&entry.path_bytes()) {
+            Ok(name) => (name.to_string(), true),
+            Err(_) => (String::from_utf8_lossy(&entry.path_bytes()).into_owned(), false),
+        };
+        if !readable {
+            // Shown with replacement characters, two such names could look like one.
+            let path = listed_path(&name);
+            index.refuse(&path, entry.size(), None, "its name is not valid UTF-8");
+            index.unreadable_names.insert(path);
+            continue;
+        }
+        let Some(path) = normalize(&name) else {
+            index.refuse_name(&name, entry.size(), entry.header().entry_type().is_dir());
             continue;
         };
         if path.is_empty() {
             continue;
         }
+        index.note_ordinary(&path);
         let mtime = entry.header().mtime().ok().map(|t| t as i64);
         let mode = entry.header().mode().ok().map(|m| m & 0o7777);
         let kind = entry.header().entry_type();
@@ -646,7 +708,26 @@ fn open_tar(data: ArchiveData, format: ArchiveFormat, index: &mut Index) -> Resu
                 count(&mut expanded, buf.len() as u64, limit)?;
                 TarContent::Bytes(Arc::new(buf))
             }
-            _ => continue,
+            tar::EntryType::Char | tar::EntryType::Block => {
+                index.refuse(&path, 0, mtime, "not a regular file (device)");
+                continue;
+            }
+            tar::EntryType::Fifo => {
+                index.refuse(&path, 0, mtime, "not a regular file (named pipe)");
+                continue;
+            }
+            // Attributes of all entries, and the label of a volume, are no entries.
+            tar::EntryType::XGlobalHeader => continue,
+            other if other.as_byte() == b'V' => continue,
+            // A folder with a list of its files, in incremental backups of GNU tar.
+            other if other.as_byte() == b'D' => {
+                index.ensure_dir(&path, mtime);
+                continue;
+            }
+            _ => {
+                index.refuse(&path, entry.size(), mtime, "an entry of an unknown type");
+                continue;
+            }
         };
         let size = content.len();
         let entry_kind = match kind {
@@ -993,9 +1074,13 @@ impl ArchiveFs {
         block.get(data, archive, b, path, threads)
     }
 
-    /// Fails for a path that several entries of the archive share: which one
-    /// counts is not clear, and comparing only one would hide the others.
-    fn unambiguous(&self, path: &str) -> Result<()> {
+    /// Fails for an entry that is listed but not read, and for a path that several
+    /// entries of the archive share: which one counts is not clear, and comparing
+    /// only one would hide the others.
+    fn readable(&self, path: &str) -> Result<()> {
+        if let Some(why) = self.index.refused.get(path) {
+            return Err(Error::Unsupported(format!("{}: {why}", join(&self.label, path))));
+        }
         match self.index.repeated.get(path) {
             Some(n) => Err(Error::Unsupported(format!(
                 "{} holds {n} entries named {path}; they are not compared, as only one of them could be",
@@ -1020,6 +1105,7 @@ impl Vfs for ArchiveFs {
 
     fn list(&self, dir: &str) -> Result<Vec<Entry>> {
         check_rel(dir)?;
+        self.readable(dir)?;
         self.index.dirs.get(dir).cloned().ok_or_else(|| Error::NotFound(join(&self.label, dir)))
     }
 
@@ -1033,7 +1119,7 @@ impl Vfs for ArchiveFs {
 
     fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
         check_rel(path)?;
-        self.unambiguous(path)?;
+        self.readable(path)?;
         if let Backend::SevenZ { index_of, .. } = &self.backend
             && let Some(block) = self.solid_block_of(path)
         {
@@ -1098,7 +1184,7 @@ impl Vfs for ArchiveFs {
 
     fn read(&self, path: &str) -> Result<Data> {
         check_rel(path)?;
-        self.unambiguous(path)?;
+        self.readable(path)?;
         let not_found = || Error::NotFound(join(&self.label, path));
         match &self.backend {
             Backend::Zip { archive, index_of } => {

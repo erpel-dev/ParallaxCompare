@@ -360,7 +360,55 @@ impl SourceSpec {
     }
 }
 
+/// Whether `path` is the null device, which `git difftool` passes for the side of
+/// an added or deleted file that does not exist (`nul` for programs on Windows).
+fn is_null_device(path: &str) -> bool {
+    path == "/dev/null" || cfg!(windows) && path.eq_ignore_ascii_case("nul")
+}
+
+/// The null device as an empty file, whatever name it is asked for.
+struct EmptyFile;
+
+impl Vfs for EmptyFile {
+    fn label(&self) -> String {
+        "/dev/null".into()
+    }
+
+    fn list(&self, dir: &str) -> Result<Vec<Entry>> {
+        Err(Error::NotFound(dir.to_string()))
+    }
+
+    fn stat(&self, path: &str) -> Result<Entry> {
+        let name = split_parent(path).1.to_string();
+        Ok(Entry { name, kind: EntryKind::File, size: 0, mtime: None, quick_id: None, mode: None, ignored: false })
+    }
+
+    fn read(&self, _path: &str) -> Result<crate::vfs::Data> {
+        Ok(crate::vfs::Data::from_vec(Vec::new()))
+    }
+}
+
+fn open_null_device(spec: &SourceSpec, path: &str) -> Source {
+    Source {
+        spec: spec.clone(),
+        vfs: Arc::new(EmptyFile),
+        root: "null".into(),
+        watch: None,
+        info: SourceInfo {
+            kind: SourceKind::File,
+            display: path.to_string(),
+            rev: None,
+            commit: None,
+            commit_summary: None,
+            writable: false,
+        },
+    }
+}
+
 fn open_local(spec: &SourceSpec, path: &str, opts: SourceOptions) -> Result<Source> {
+    if is_null_device(path) {
+        return Ok(open_null_device(spec, path));
+    }
     let (outer, inner) = split_archive_path(path);
     let outer_path = PathBuf::from(outer);
     let meta = std::fs::metadata(&outer_path).map_err(|e| Error::io(outer, e))?;
@@ -725,7 +773,15 @@ pub fn open_pair(
     if label.is_some() {
         left.info.rev = label;
     }
-    Ok((left, right.open(opts)?))
+    let mut right = right.open(opts)?;
+    // The file that does not exist has the other one's name, which tells how to show it.
+    let null = [&left, &right].map(|s| matches!(&s.spec, SourceSpec::Local { path } if is_null_device(path)));
+    match null {
+        [true, false] => left.root = split_parent(&right.root).1.to_string(),
+        [false, true] => right.root = split_parent(&left.root).1.to_string(),
+        _ => {}
+    }
+    Ok((left, right))
 }
 
 /// `~` and `~/…` (also `~\…`, and `~@rev` for the home folder at a Git revision)

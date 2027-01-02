@@ -43,7 +43,7 @@ after(async () => {
 
 beforeEach(async () => {
   await page?.close();
-  page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  page = await browser.newPage({ viewport: { width: 1400, height: 900 }, locale: 'en-US' });
   page.on('pageerror', (error) => assert.fail(`error in the page: ${error.message}`));
   await page.addInitScript({ path: new URL('./backend.js', import.meta.url).pathname });
   await page.goto(origin);

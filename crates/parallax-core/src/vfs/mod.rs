@@ -251,6 +251,18 @@ pub fn check_rel(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// [`check_rel`] for a tree that only `/` divides into folders: on disk, and in Git.
+/// There a `\` is part of a name, except on Windows.
+pub(crate) fn check_tree_rel(path: &str) -> Result<()> {
+    if cfg!(windows) {
+        return check_rel(path);
+    }
+    match path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        true => Err(crate::Error::InvalidSource(path.to_string())),
+        false => Ok(()),
+    }
+}
+
 /// Looks up an entry in a tree index that maps each folder to its children.
 pub(crate) fn find_entry(dirs: &HashMap<String, Vec<Entry>>, path: &str) -> Result<Entry> {
     let (parent, name) = split_parent(path);

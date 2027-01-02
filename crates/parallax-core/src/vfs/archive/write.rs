@@ -10,9 +10,10 @@
 use std::collections::HashSet;
 use std::io::{self, Cursor, Write};
 use std::num::NonZeroU64;
+use std::path::Component;
 use std::time::{Duration, SystemTime};
 
-use super::{ArchiveData, ArchiveFormat, ArchiveFs, ArchiveReader, Backend, civil_to_unix, tar_reader};
+use super::{ArchiveData, ArchiveFormat, ArchiveFs, ArchiveReader, Backend, civil_to_unix, listed_path, tar_reader};
 use crate::progress::Progress;
 use crate::vfs::{Change, Data, EntryKind, Vfs, normalize};
 use crate::{Error, Result};
@@ -37,6 +38,25 @@ impl ArchiveFs {
                     self.label()
                 )));
             }
+        }
+        // A `\` is part of a name on other systems and separates folders in archives:
+        // such an entry would be read back as another one.
+        if let Some(put) = edits.puts.iter().find(|p| normalize(&p.path).as_ref() != Some(&p.path)) {
+            return Err(Error::Unsupported(format!(
+                "{} cannot be stored in {}: in an archive, this name stands for another path",
+                put.path,
+                self.label()
+            )));
+        }
+        // One row for an entry that leads out of the archive and one that is really
+        // named so: which of them is meant is not clear.
+        // So it is for names that only look alike, with characters that cannot be shown.
+        let both = self.index.outside.intersection(&self.index.named_alike).chain(&self.index.unreadable_names);
+        if let Some(path) = both.into_iter().find(|path| edits.names(path)) {
+            return Err(Error::Unsupported(format!(
+                "{path} can stand for several entries of {}; it is not changed",
+                self.label()
+            )));
         }
         progress.expect(edits.puts.len() as u64);
         match &self.backend {
@@ -86,12 +106,17 @@ impl Edits {
         edits
     }
 
+    /// Whether a change is about the row `path` itself, not a folder around it.
+    fn names(&self, path: &str) -> bool {
+        self.replaced.contains(path) || self.removed.iter().any(|r| r == path)
+    }
+
     /// Whether the old entry named `name` (as stored) is left out.
     fn drops(&self, name: &str) -> bool {
-        // Entries whose names cannot be shown are kept as they are.
-        let Some(path) = normalize(name).filter(|p| !p.is_empty()) else {
+        let path = listed_path(name);
+        if path.is_empty() {
             return false;
-        };
+        }
         self.replaced.contains(&path) || self.removed.iter().any(|r| is_within(&path, r))
     }
 }
@@ -303,24 +328,79 @@ fn cancelled_or(progress: &Progress, e: impl std::fmt::Display) -> Error {
 fn write_tar(data: &ArchiveData, format: ArchiveFormat, edits: &Edits, progress: &Progress) -> Result<Vec<u8>> {
     let mut old = tar::Archive::new(tar_reader(data, format)?);
     let mut tar = tar::Builder::new(Vec::new());
+    // Names of the attributes that hold for all entries, unless they have their own.
+    let mut global = std::collections::BTreeSet::new();
     for entry in old.entries().map_err(Error::archive)? {
         progress.advance(1)?;
         let mut entry = entry.map_err(Error::archive)?;
         let path = entry.path().map_err(Error::archive)?.into_owned();
         let entry_type = entry.header().entry_type();
-        if entry_type.is_pax_global_extensions() || edits.drops(&path.to_string_lossy()) {
+        if entry_type.is_pax_global_extensions() {
+            // Attributes of all entries after it, and what `git archive` writes the
+            // commit into: copied as it is, in its place.
+            let header = entry.header().clone();
+            let mut records = Vec::new();
+            io::Read::read_to_end(&mut entry, &mut records).map_err(Error::archive)?;
+            for record in tar::PaxExtensions::new(&records).flatten() {
+                if let Ok(key) = record.key()
+                    && !matches!(key, "comment" | "charset" | "hdrcharset")
+                {
+                    global.insert(key.to_string());
+                }
+            }
+            tar.append(&header, &records[..]).map_err(Error::archive)?;
             continue;
         }
+        if edits.drops(&path.to_string_lossy()) {
+            continue;
+        }
+        // Extended attributes, sub-second times and large ids are in records of their
+        // own before the entry. The name, target and size are written anew.
+        let mut records = Vec::new();
+        if let Some(extensions) = entry.pax_extensions().map_err(Error::archive)? {
+            for record in extensions {
+                let record = record.map_err(Error::archive)?;
+                if let Ok(key) = record.key()
+                    && !matches!(key, "path" | "linkpath" | "size")
+                    && !key.starts_with("GNU.sparse.")
+                {
+                    records.push((key.to_string(), record.value_bytes().to_vec()));
+                }
+            }
+        }
+        // A name that leads out of the archive is kept, but the library does not write
+        // one (and `./a` as `a`): the entry is copied as it is stored. What of its name or target is not
+        // in its header, as they are long, goes into records.
+        // So is a hard link that holds the data of its file, which is written without.
+        let is_link = entry_type.is_symlink() || entry_type.is_hard_link();
+        let plain = path.components().all(|c| matches!(c, Component::Normal(_))) && !(is_link && entry.size() > 0);
+        if !plain {
+            let (name, target) = (entry.path_bytes().into_owned(), entry.link_name_bytes().map(|t| t.into_owned()));
+            if name != *entry.header().path_bytes() {
+                records.push(("path".into(), name));
+            }
+            if let Some(target) = target.filter(|t| entry.header().link_name_bytes().is_none_or(|own| own != *t)) {
+                records.push(("linkpath".into(), target));
+            }
+        }
+        if !records.is_empty() {
+            tar.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
+                .map_err(Error::archive)?;
+        }
         let mut header = entry.header().clone();
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
+        if entry_type.is_gnu_sparse() {
+            // Reading fills in the holes, so the copy is a plain file.
+            header.set_entry_type(tar::EntryType::Regular);
+        }
+        // The size that counts can be in a record, which is not written again.
+        header.set_size(entry.size());
+        if !plain {
+            header.set_cksum();
+            tar.append(&header, &mut entry)
+        } else if is_link {
             let target = entry.link_name().map_err(Error::archive)?.unwrap_or_default().into_owned();
             tar.append_link(&mut header, &path, &target)
         } else {
-            if entry_type.is_gnu_sparse() {
-                // Reading fills in the holes, so the copy is a plain file.
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_size(entry.size());
-            }
             tar.append_data(&mut header, &path, &mut entry)
         }
         .map_err(Error::archive)?;
@@ -330,7 +410,25 @@ fn write_tar(data: &ArchiveData, format: ArchiveFormat, edits: &Edits, progress:
     for put in &edits.puts {
         progress.advance(1)?;
         let mut header = tar::Header::new_gnu();
-        header.set_mtime(put.mtime.map_or(now, |t| t.max(0) as u64));
+        let mtime = put.mtime.map_or(now, |t| t.max(0) as u64);
+        header.set_mtime(mtime);
+        if !global.is_empty() {
+            // What the header says, as records, which count more than the global ones;
+            // an empty value takes an attribute away.
+            let own = global.iter().map(|key| {
+                let value = match key.as_str() {
+                    "mtime" => mtime.to_string().into_bytes(),
+                    "uid" | "gid" => b"0".to_vec(),
+                    "size" => if put.kind == EntryKind::File { put.data.len() } else { 0 }.to_string().into_bytes(),
+                    "path" => put.path.clone().into_bytes(),
+                    "linkpath" if put.kind == EntryKind::Symlink => put.data.to_vec(),
+                    _ => Vec::new(),
+                };
+                (key.as_str(), value)
+            });
+            let own: Vec<(&str, Vec<u8>)> = own.collect();
+            tar.append_pax_extensions(own.iter().map(|(k, v)| (*k, v.as_slice()))).map_err(Error::archive)?;
+        }
         match put.kind {
             EntryKind::Dir => {
                 header.set_entry_type(tar::EntryType::Directory);

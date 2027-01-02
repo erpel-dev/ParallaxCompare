@@ -338,6 +338,16 @@ fn pattern_set(patterns: Vec<String>, insensitive: bool) -> Result<RegexSet> {
         .map_err(|e| Error::InvalidSource(format!("file pattern: {e}")))
 }
 
+/// A pattern as it is matched: `build/`, as `.gitignore` files write a folder, and
+/// `./build`, as shells complete it, name the same entry as `build`.
+fn folder_pattern(pattern: &str) -> &str {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    let trimmed = pattern.trim_end_matches('/');
+    // An odd number of backslashes escapes the separator after them.
+    let backslashes = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
+    if backslashes % 2 == 1 { pattern } else { trimmed }
+}
+
 /// Include patterns: those without `/` match names, the others relative paths.
 pub struct Includes {
     names: RegexSet,
@@ -347,7 +357,7 @@ pub struct Includes {
 impl Includes {
     pub fn new(patterns: &[String]) -> Result<Self> {
         let (mut names, mut paths) = (Vec::new(), Vec::new());
-        for pattern in patterns.iter().filter(|p| !p.is_empty()) {
+        for pattern in patterns.iter().map(|p| folder_pattern(p)).filter(|p| !p.is_empty()) {
             let by_path = pattern.contains('/');
             let regex = glob_regex(pattern.trim_start_matches('/'), by_path)?;
             if by_path {
@@ -380,23 +390,39 @@ impl Includes {
     }
 }
 
-/// Exclude patterns, matched against entry names and relative paths.
-pub struct Excludes(RegexSet);
+/// Exclude patterns, matched against entry names and relative paths; those that
+/// start with `/` against paths only.
+pub struct Excludes {
+    anywhere: RegexSet,
+    from_root: RegexSet,
+}
 
 impl Excludes {
     pub fn new(patterns: &[String]) -> Result<Self> {
-        let regexes = patterns.iter().map(|p| glob_regex(p, false)).collect::<Result<Vec<_>>>()?;
-        Ok(Excludes(pattern_set(regexes, false)?))
+        let (mut anywhere, mut from_root) = (Vec::new(), Vec::new());
+        for pattern in patterns.iter().map(|p| folder_pattern(p)).filter(|p| !p.is_empty()) {
+            match pattern.strip_prefix('/') {
+                // A path from the top, where `*` stays within one folder.
+                Some(rest) => from_root.push(glob_regex(rest, true)?),
+                None => anywhere.push(glob_regex(pattern, false)?),
+            }
+        }
+        Ok(Excludes { anywhere: pattern_set(anywhere, false)?, from_root: pattern_set(from_root, false)? })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.anywhere.is_empty() && self.from_root.is_empty()
     }
 
     /// Whether the entry at `rel`, named `name`, is excluded.
     pub fn matches(&self, rel: &str, name: &str) -> bool {
-        !self.0.is_empty() && (self.0.is_match(name) || self.0.is_match(rel))
+        !self.is_empty()
+            && (self.anywhere.is_match(name) || self.anywhere.is_match(rel) || self.from_root.is_match(rel))
     }
 
     /// Whether `rel` or a folder above it is excluded, so the compare never sees it.
     pub fn covers(&self, rel: &str) -> bool {
-        if self.0.is_empty() {
+        if self.is_empty() {
             return false;
         }
         let mut end = 0;
@@ -1429,6 +1455,27 @@ pub fn flatten(node: &Node) -> Vec<(String, Status)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patterns_for_folders() {
+        let excludes = |p: &str| Excludes::new(&[p.to_string()]).unwrap();
+        for pattern in ["build", "build/", "./build", "./build/"] {
+            assert!(excludes(pattern).covers("build/out.o"), "{pattern}");
+            assert!(excludes(pattern).covers("lib/build/out.o"), "{pattern}");
+            assert!(!excludes(pattern).covers("rebuild/out.o"), "{pattern}");
+        }
+        for pattern in ["/build", "/build/"] {
+            assert!(excludes(pattern).covers("build/out.o"), "{pattern}");
+            assert!(!excludes(pattern).covers("lib/build/out.o"), "only at the top: {pattern}");
+        }
+        assert!(excludes("/*.log").covers("a.log") && !excludes("/*.log").covers("sub/b.log"));
+        assert!(excludes("/lib/**").covers("lib/a/b"));
+        assert!(excludes(r"a\\/").covers(r"a\/f"), "a folder named with a backslash");
+        assert!(excludes("lib/build/").covers("lib/build/out.o"));
+        assert!(!excludes("/").covers("a"));
+        let includes = |p: &str| Includes::new(&[p.to_string()]).unwrap();
+        assert!(includes("src/").covers("src/a.c") && !includes("src/").covers("doc/a.c"));
+    }
 
     #[test]
     fn preview_lists_empty_folders_while_budget_remains() {

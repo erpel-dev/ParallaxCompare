@@ -44,6 +44,8 @@ quick-xml = "0.42"
 object = { version = "0.40", default-features = false, features = ["read", "std", "compression"] }
 gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff", "ico"] }
+# The pages of a TIFF after the first, which image does not read; the version it uses.
+tiff = { version = "0.11", default-features = false }
 pdf-extract = "0.12"
 crc32fast = "1"
 cafebabe = "0.9"

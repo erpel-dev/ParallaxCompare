@@ -2434,3 +2434,408 @@ fn incremental_refresh_agrees_with_a_fresh_comparison() {
         assert_eq!(tree::find(&root, "keep").unwrap().status, Status::Same, "{includes:?}");
     }
 }
+
+/// A damaged file is a file that differs, and the other files are still compared.
+#[test]
+fn a_damaged_file_does_not_end_the_comparison() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write(a.path(), &[("a.dbc", "BU_: A\n"), ("main.c", "1")]);
+    write(b.path(), &[("a.dbc", "BU_: A\nVAL_"), ("main.c", "2")]);
+    let list = statuses(&a.path().display().to_string(), &b.path().display().to_string(), &CompareOptions::default());
+    assert_eq!(status_of(&list, "a.dbc"), Status::Different);
+    assert_eq!(status_of(&list, "main.c"), Status::Different);
+}
+
+/// A `\` is an ordinary character in a name in Git: left out, a change would go unseen.
+#[test]
+#[cfg(unix)]
+fn git_names_with_a_backslash_are_compared() {
+    let dir = make_repo();
+    let repo = dir.path();
+    write(
+        repo,
+        &[("sub/a\\b.sh", "old"), ("sub/\\lead", "old"), ("sub/same.txt", "s"), ("\\top", "old"), ("x\\..\\y", "old")],
+    );
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "names"]);
+    write(repo, &[("sub/a\\b.sh", "new"), ("\\top", "new"), ("x\\..\\y", "new")]);
+    git(repo, &["add", "-A"]);
+    let at = |rev: &str| format!("{}@{rev}", repo.display());
+    let opts = CompareOptions::default();
+    let staged = statuses(&at("HEAD"), &at(parallax_core::versions::STAGED), &opts);
+    assert_eq!(status_of(&staged, "sub/a\\b.sh"), Status::Different);
+    git(repo, &["commit", "-qm", "change"]);
+    let list = statuses(&at("HEAD~1"), &at("HEAD"), &opts);
+    assert_eq!(status_of(&list, "sub/a\\b.sh"), Status::Different);
+    assert_eq!(status_of(&list, "\\top"), Status::Different);
+    assert_eq!(status_of(&list, "x\\..\\y"), Status::Different);
+    assert_eq!(status_of(&list, "sub/\\lead"), Status::Same);
+    assert_eq!(status_of(&list, "sub/same.txt"), Status::Same);
+    let clean = statuses(&at("HEAD"), &repo.display().to_string(), &opts);
+    assert_eq!(status_of(&clean, "sub/a\\b.sh"), Status::Same);
+}
+
+/// A bare repository reached through `..`, as `../repo.git@v1` from a folder next to it.
+#[test]
+fn bare_repositories_open_through_a_parent_folder() {
+    let dir = make_repo();
+    let out = tempfile::tempdir().unwrap();
+    let bare = out.path().join("bare.git");
+    git(dir.path(), &["clone", "-q", "--bare", ".", &bare.display().to_string()]);
+    fs::create_dir(out.path().join("next")).unwrap();
+    let spec = format!("{}@HEAD", out.path().join("next/../bare.git").display());
+    SourceSpec::parse(&spec).open(SourceOptions::default()).expect("opens");
+}
+
+/// What lies deeper than the system lets a path reach is an error, not left out.
+#[test]
+#[cfg(target_os = "linux")]
+fn entries_with_paths_too_long_are_errors() {
+    use cap_std::{ambient_authority, fs::Dir};
+    let dir = tempfile::tempdir().unwrap();
+    for side in ["l", "r"] {
+        fs::create_dir(dir.path().join(side)).unwrap();
+        let mut at = Dir::open_ambient_dir(dir.path().join(side), ambient_authority()).unwrap();
+        for _ in 0..45 {
+            let name = "d".repeat(100);
+            at.create_dir(&name).unwrap();
+            at = at.open_dir(&name).unwrap();
+        }
+        at.write("f", side).unwrap();
+    }
+    let path = |side: &str| SourceSpec::parse(&dir.path().join(side).display().to_string());
+    let (l, r) = open_pair(&path("l"), &path("r"), SourceOptions::default(), false).unwrap();
+    let result = compare::compare(&l, &r, &CompareOptions::default(), &Control::default()).unwrap();
+    assert!(result.summary.errors > 0, "{:?}", result.summary);
+    // `remove_dir_all` of the test folder needs no long paths.
+}
+
+/// Entries that are not compared are listed, and reading them fails: left out,
+/// archives that differ in them would look the same.
+#[test]
+fn archive_entries_that_cannot_be_compared_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let tar = |name: &str, evil: &str| {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut add = |path: &str, kind: tar::EntryType, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.as_gnu_mut().unwrap().name[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_entry_type(kind);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+        };
+        add("ok", tar::EntryType::Regular, b"1");
+        add("../up", tar::EntryType::Regular, evil.as_bytes());
+        add("dev/null", tar::EntryType::Char, b"");
+        if evil == "1" {
+            add("../dir/", tar::EntryType::Directory, b"");
+        }
+        let path = dir.path().join(name);
+        fs::write(&path, builder.into_inner().unwrap()).unwrap();
+        path.display().to_string()
+    };
+    let list = statuses(&tar("a.tar", "1"), &tar("b.tar", "2"), &CompareOptions::default());
+    assert_eq!(status_of(&list, "ok"), Status::Same);
+    assert_eq!(status_of(&list, "(..)/up"), Status::Error);
+    assert_eq!(status_of(&list, "dev/null"), Status::Error);
+    assert_eq!(status_of(&list, "(..)/dir"), Status::Error);
+    let zip = dir.path().join("a.zip");
+    fs::write(&zip, zip_bytes(&[("ok", "1"), ("../up", "1")])).unwrap();
+    let source = SourceSpec::parse(&zip.display().to_string()).open(SourceOptions::default()).unwrap();
+    assert!(source.vfs.read(&source.path("(..)/up")).is_err());
+    // An unsafe folder is an error too, also against one that really has that name.
+    let folder = |name: &str| {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        zip.add_directory(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.finish().unwrap();
+        let path = dir.path().join(format!("{}.zip", name.len()));
+        fs::write(&path, buf.into_inner()).unwrap();
+        path.display().to_string()
+    };
+    let list = statuses(&folder("../evil"), &folder("(..)/evil"), &CompareOptions::default());
+    assert_eq!(status_of(&list, "(..)/evil"), Status::Error);
+    // One row for two entries: neither is deleted or replaced.
+    let both = dir.path().join("both.zip");
+    fs::write(&both, zip_bytes(&[("../x", "1"), ("(..)/x", "2"), ("ok", "1")])).unwrap();
+    let before = fs::read(&both).unwrap();
+    let other = dir.path().join("other");
+    write(&other, &[("(..)/x", "3")]);
+    let spec = |p: &Path| SourceSpec::parse(&p.display().to_string());
+    let (l, r) = open_pair(&spec(&other), &spec(&both), SourceOptions::default(), false).unwrap();
+    assert!(r.vfs.read(&r.path("(..)/x")).is_err());
+    assert!(delete(&r, "(..)/x").unwrap_err().to_string().contains("several entries"));
+    assert!(copy(&l, &r, "(..)/x").is_err());
+    assert_eq!(fs::read(&both).unwrap(), before);
+    // Otherwise such a row can be deleted, like an entry that really has that name.
+    delete(&source, "(..)/up").unwrap();
+    let mut names: Vec<String> = zip::ZipArchive::new(fs::File::open(&zip).unwrap())
+        .unwrap()
+        .file_names()
+        .map(|n| n.unwrap().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["ok"]);
+    fs::write(&zip, zip_bytes(&[("ok", "1"), ("(..)/real", "1"), ("a/../x", "1"), ("a/b", "1")])).unwrap();
+    source.vfs.changed("");
+    delete(&source, "(..)/real").unwrap();
+    delete(&source, "a").unwrap();
+    let names: Vec<String> = zip::ZipArchive::new(fs::File::open(&zip).unwrap())
+        .unwrap()
+        .file_names()
+        .map(|n| n.unwrap().into_owned())
+        .collect();
+    assert_eq!(names, ["ok"], "the folder goes with what is listed in it");
+}
+
+/// Rewriting a tar keeps the extended attributes of the entries that stay.
+#[test]
+fn tar_rewrite_keeps_extended_attributes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.tar");
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.append_pax_extensions([("SCHILY.xattr.user.k", &b"v\x00w"[..])]).unwrap();
+    for name in ["keep".to_string(), "n".repeat(150), "gone".into()] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o640);
+        builder.append_data(&mut header, &name, &b"1"[..]).unwrap();
+    }
+    fs::write(&path, builder.into_inner().unwrap()).unwrap();
+    let source = SourceSpec::parse(&path.display().to_string()).open(SourceOptions::default()).unwrap();
+    delete(&source, "gone").unwrap();
+    let mut archive = tar::Archive::new(fs::File::open(&path).unwrap());
+    let mut seen = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let attributes: Vec<(String, Vec<u8>)> = entry
+            .pax_extensions()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .map(|r| r.unwrap())
+            .map(|r| (r.key().unwrap().to_string(), r.value_bytes().to_vec()))
+            .collect();
+        seen.push((entry.path().unwrap().display().to_string(), attributes));
+    }
+    let kept = vec![("SCHILY.xattr.user.k".to_string(), b"v\x00w".to_vec())];
+    assert_eq!(seen, [("keep".to_string(), kept), ("n".repeat(150), Vec::new())]);
+}
+
+/// The header that `git archive` writes the commit into, and attributes for all
+/// entries, survive a rewrite.
+#[test]
+fn tar_rewrite_keeps_global_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.tar");
+    let record = b"52 comment=0123456789012345678901234567890123456789\n";
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut global = tar::Header::new_ustar();
+    global.set_path("pax_global_header").unwrap();
+    global.set_entry_type(tar::EntryType::XGlobalHeader);
+    global.set_size(record.len() as u64);
+    global.set_cksum();
+    builder.append(&global, &record[..]).unwrap();
+    for name in ["keep", "gone"] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        builder.append_data(&mut header, name, &b"1"[..]).unwrap();
+    }
+    fs::write(&path, builder.into_inner().unwrap()).unwrap();
+    let source = SourceSpec::parse(&path.display().to_string()).open(SourceOptions::default()).unwrap();
+    assert_eq!(source.vfs.list(&source.path("")).unwrap().len(), 2, "the header is no file");
+    delete(&source, "gone").unwrap();
+    let mut archive = tar::Archive::new(fs::File::open(&path).unwrap());
+    let mut entries = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+        entries.push((entry.header().entry_type(), data));
+    }
+    assert_eq!(entries, [(tar::EntryType::XGlobalHeader, record.to_vec()), (tar::EntryType::Regular, b"1".to_vec())]);
+}
+
+/// A `\\` in a name separates folders in an archive: the entry would come back as
+/// another one, so it is not written, and the archive stays as it is.
+#[test]
+#[cfg(unix)]
+fn names_that_archives_cannot_hold_are_not_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("to.zip"));
+    write(&from, &[("dir/a\\..\\b", "1"), ("dir/ok", "1"), ("two/a\\b", "1")]);
+    fs::write(&to, zip_bytes(&[("in", "1")])).unwrap();
+    let spec = |p: &Path| SourceSpec::parse(&p.display().to_string());
+    let (l, r) = open_pair(&spec(&from), &spec(&to), SourceOptions::default(), false).unwrap();
+    let before = fs::read(&to).unwrap();
+    for folder in ["dir", "two"] {
+        let error = copy(&l, &r, folder).unwrap_err().to_string();
+        assert!(error.contains("cannot be stored"), "{error}");
+    }
+    assert_eq!(fs::read(&to).unwrap(), before);
+    // Another folder takes them.
+    let other = dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let (l, r) = open_pair(&spec(&from), &spec(&other), SourceOptions::default(), false).unwrap();
+    assert_eq!(copy(&l, &r, "dir").unwrap(), 2);
+    assert!(other.join("dir/a\\..\\b").is_file());
+}
+
+/// Attributes for all entries of a tar do not change what is written anew.
+#[test]
+fn global_tar_attributes_are_not_those_of_new_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, path) = (dir.path().join("l"), dir.path().join("a.tar"));
+    write(&folder, &[("old", "22"), ("new", "333")]);
+    let records = b"13 mtime=555\n13 uname=bob\n";
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut global = tar::Header::new_ustar();
+    global.set_path("pax_global_header").unwrap();
+    global.set_entry_type(tar::EntryType::XGlobalHeader);
+    global.set_size(records.len() as u64);
+    global.set_cksum();
+    builder.append(&global, &records[..]).unwrap();
+    for name in ["keep", "old"] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        builder.append_data(&mut header, name, &b"1"[..]).unwrap();
+    }
+    fs::write(&path, builder.into_inner().unwrap()).unwrap();
+    let spec = |p: &Path| SourceSpec::parse(&p.display().to_string());
+    let (l, r) = open_pair(&spec(&folder), &spec(&path), SourceOptions::default(), false).unwrap();
+    for name in ["old", "new"] {
+        copy(&l, &r, name).unwrap();
+    }
+    let mut archive = tar::Archive::new(fs::File::open(&path).unwrap());
+    let mut own = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.header().entry_type().is_pax_global_extensions() {
+            continue;
+        }
+        let (name, mtime) = (entry.path().unwrap().display().to_string(), entry.header().mtime().unwrap());
+        let records = entry.pax_extensions().unwrap().into_iter().flatten().map(|r| r.unwrap());
+        let records: Vec<String> = records.map(|r| format!("{}={}", r.key().unwrap(), r.value().unwrap())).collect();
+        own.push((name, records == [format!("mtime={mtime}"), "uname=".into()]));
+    }
+    assert_eq!(own, [("keep".to_string(), false), ("old".to_string(), true), ("new".to_string(), true)]);
+}
+
+/// A tar with the bytes of each name and its type as given, which `tar` itself refuses.
+fn raw_tar(entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, kind, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
+        header.set_entry_type(tar::EntryType::new(*kind));
+        header.set_size(data.len() as u64);
+        header.set_mode(0o640);
+        header.set_mtime(77);
+        header.set_cksum();
+        builder.append(&header, *data).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+/// Entries that lead out of a tar stay as they are when something else changes.
+#[test]
+fn a_tar_with_unsafe_names_can_be_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.tar");
+    let long = format!("../{}", "n".repeat(150));
+    let mut builder =
+        tar::Builder::new(raw_tar(&[(b"ok", b'0', b"1"), (b"../x", b'0', b"out"), (b"/abs", b'0', b"abs")]));
+    builder.append_pax_extensions([("path", long.as_bytes())]).unwrap();
+    let mut data = builder.into_inner().unwrap();
+    // The archives one after the other, without the end of the first ones.
+    let first = raw_tar(&[(b"ok", b'0', b"1"), (b"../x", b'0', b"out"), (b"/abs", b'0', b"abs")]).len() - 1024;
+    data.drain(first..first + 1024);
+    data.truncate(data.len() - 1024);
+    data.extend(raw_tar(&[(b"../short", b'0', b"long"), (b"../y", b'0', b"y")]));
+    fs::write(&path, data).unwrap();
+    let names = || -> Vec<(String, u64, u64)> {
+        let mut archive = tar::Archive::new(fs::File::open(&path).unwrap());
+        let entries = archive.entries().unwrap().map(|e| e.unwrap());
+        entries.map(|e| (e.path().unwrap().display().to_string(), e.size(), e.header().mtime().unwrap())).collect()
+    };
+    let entry = |name: &str, size: u64| (name.to_string(), size, 77);
+    assert_eq!(names(), [entry("ok", 1), entry("../x", 3), entry("/abs", 3), entry(&long, 4), entry("../y", 1)]);
+    let source = SourceSpec::parse(&path.display().to_string()).open(SourceOptions::default()).unwrap();
+    delete(&source, "ok").unwrap();
+    assert_eq!(names(), [entry("../x", 3), entry("/abs", 3), entry(&long, 4), entry("../y", 1)]);
+    delete(&source, "(..)/x").unwrap();
+    assert_eq!(names(), [entry("/abs", 3), entry(&long, 4), entry("../y", 1)]);
+    delete(&source, "abs").unwrap();
+    assert_eq!(names(), [entry(&long, 4), entry("../y", 1)]);
+}
+
+/// Nothing that a tar holds is left out without a word.
+#[test]
+fn unusual_tar_entries_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let tar = |name: &str, entries: &[(&[u8], u8, &[u8])]| {
+        let path = dir.path().join(name);
+        fs::write(&path, raw_tar(entries)).unwrap();
+        path.display().to_string()
+    };
+    let opts = CompareOptions::default();
+    let list = statuses(&tar("a.tar", &[(b"z", b'Z', b"1")]), &tar("b.tar", &[(b"z", b'Z', b"2")]), &opts);
+    assert_eq!(status_of(&list, "z"), Status::Error);
+    let (a, b) = (
+        tar("c.tar", &[(b"\xff", b'0', b"1"), (b"ok", b'0', b"1")]),
+        tar("d.tar", &[(b"\xfe", b'0', b"1"), (b"ok", b'0', b"1")]),
+    );
+    let list = statuses(&a, &b, &opts);
+    assert_eq!(status_of(&list, "\u{fffd}"), Status::Error);
+    assert_eq!(status_of(&list, "ok"), Status::Same);
+    let source = SourceSpec::parse(&a).open(SourceOptions::default()).unwrap();
+    assert!(delete(&source, "\u{fffd}").is_err(), "which entry is not clear");
+    // What belongs to the archive, and the folders of incremental backups.
+    let label = tar("e.tar", &[(b"label", b'V', b""), (b"d", b'D', b"Yf\0\0"), (b"d/f", b'0', b"1")]);
+    let plain = tar("f.tar", &[(b"d/f", b'0', b"1")]);
+    assert_eq!(statuses(&label, &plain, &opts), [("d".to_string(), Status::Same), ("d/f".to_string(), Status::Same)]);
+}
+
+/// A size can be in a record before the entry, with none in its header, and a hard
+/// link can hold the data of its file: both are whole after a rewrite.
+#[test]
+fn tar_rewrite_keeps_sizes_in_records_and_links_with_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.tar");
+    let mut data = Vec::new();
+    let mut add = |name: &str, kind: u8, size: u64, content: &[u8]| {
+        let mut header = tar::Header::new_ustar();
+        header.set_path(name).unwrap();
+        header.set_entry_type(tar::EntryType::new(kind));
+        header.set_size(size);
+        header.set_mode(0o644);
+        if kind == b'1' {
+            header.set_link_name("foo").unwrap();
+        }
+        header.set_cksum();
+        data.extend_from_slice(header.as_bytes());
+        data.extend_from_slice(content);
+        data.resize(data.len().next_multiple_of(512), 0);
+    };
+    add("records", b'x', 9, b"9 size=5\n");
+    add("foo", b'0', 0, b"hello");
+    add("link", b'1', 5, b"hello");
+    add("gone", b'0', 1, b"1");
+    add("last", b'0', 1, b"2");
+    data.resize(data.len() + 1024, 0);
+    fs::write(&path, data).unwrap();
+    let source = SourceSpec::parse(&path.display().to_string()).open(SourceOptions::default()).unwrap();
+    delete(&source, "gone").unwrap();
+    let mut archive = tar::Archive::new(fs::File::open(&path).unwrap());
+    let mut seen = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
+        seen.push((entry.path().unwrap().display().to_string(), entry.header().size().unwrap(), content));
+    }
+    let entry = |name: &str, content: &str| (name.to_string(), content.len() as u64, content.to_string());
+    assert_eq!(seen, [entry("foo", "hello"), entry("link", "hello"), entry("last", "2")]);
+}

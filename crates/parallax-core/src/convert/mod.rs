@@ -799,11 +799,12 @@ pub fn render_source(
     companion: Option<&str>,
     arxml: ArxmlIgnore,
 ) -> Result<String> {
-    match view {
+    unpanicked(|| match view {
         View::FlatbufferData => flatbuffers::data(source, rel, data, companion),
         View::FirmwareSymbols => firmware::by_symbol(source, rel, data, companion),
         _ => render_ignoring(view, name, data, arxml),
-    }
+    })
+    .unwrap_or_else(|| Err(Error::Unsupported("the file could not be read (internal error)".into())))
 }
 
 /// [`render`] without the details of ARXML files that `arxml` leaves out.
@@ -834,7 +835,7 @@ struct Renders {
 impl Renders {
     /// Whether both sides render, and render the same.
     fn equal(&mut self, view: View, name: &str, left: &[u8], right: &[u8]) -> Option<bool> {
-        let render = |data| render_ignoring(view, name, data, self.arxml).ok();
+        let render = |data| unpanicked(|| render_ignoring(view, name, data, self.arxml).ok()).flatten();
         let (a, b) = self.done.entry(view).or_insert_with(|| (render(left), render(right)));
         Some(a.as_ref()? == b.as_ref()?)
     }
@@ -850,7 +851,7 @@ pub fn similar_view(name: &str, left: &[u8], right: &[u8], views: &[View], arxml
         return None;
     }
     let mut renders = Renders { arxml, ..Default::default() };
-    let reason = content_equal_with(name, left, right, &mut renders)?;
+    let reason = unpanicked(|| content_equal_with(name, left, right, &mut renders))??;
     if views.first() == Some(&View::Image) {
         return Some(Similar { view: View::Image, reason, texts: None });
     }
@@ -1039,7 +1040,13 @@ pub fn content_equal(name: &str, left: &[u8], right: &[u8]) -> Option<&'static s
 
 /// [`content_equal`], where the details of ARXML files that `arxml` leaves out do not count.
 pub fn content_equal_ignoring(name: &str, left: &[u8], right: &[u8], arxml: ArxmlIgnore) -> Option<&'static str> {
-    content_equal_with(name, left, right, &mut Renders { arxml, ..Default::default() })
+    unpanicked(|| content_equal_with(name, left, right, &mut Renders { arxml, ..Default::default() })).flatten()
+}
+
+/// Runs a converter, which reads files of any origin: one that panics on damaged
+/// input fails (`None`) for that file, and does not end the whole comparison.
+fn unpanicked<T>(convert: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(convert)).ok()
 }
 
 fn content_equal_with(name: &str, left: &[u8], right: &[u8], renders: &mut Renders) -> Option<&'static str> {
@@ -1117,7 +1124,7 @@ fn content_equal_with(name: &str, left: &[u8], right: &[u8], renders: &mut Rende
         }
         Kind::Lockfile => {
             return lockfile::same_packages(name, left, right)?
-                .then_some("same packages and versions, only order or formatting differ");
+                .then_some("same packages, versions and hashes, only order or formatting differ");
         }
         Kind::Notebook => {
             return notebook::same_cells(left, right)?.then_some("same cells, only outputs or metadata differ");
@@ -1133,10 +1140,9 @@ fn content_equal_with(name: &str, left: &[u8], right: &[u8], renders: &mut Rende
         Kind::Toml => {
             return data::same_toml(left, right)?.then_some("same data, only formatting, order or comments differ");
         }
-        // Like YAML and TOML: equal as data. Numbers keep their spelling (1 is not 1.0).
+        // Like YAML and TOML: equal as data.
         Kind::Json if left.len().max(right.len()) <= MAX_JSON_COMPARE => {
-            let parse = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok();
-            return (parse(left)? == parse(right)?).then_some("same data, only formatting or key order differ");
+            return pretty::same_json(left, right)?.then_some("same data, only formatting or key order differ");
         }
         Kind::Rst => {
             let (l, r) = (text::decode(left).text, text::decode(right).text);
@@ -1462,7 +1468,7 @@ mod tests {
         assert_eq!(eq("a.ipynb", "notebook/analysis-v1.ipynb", "notebook/analysis-v2.ipynb"), None);
         assert_eq!(
             eq("package-lock.json", "lockfile/npm-v2/package-lock.json", "lockfile/npm-v3/package-lock.json"),
-            Some("same packages and versions, only order or formatting differ")
+            Some("same packages, versions and hashes, only order or formatting differ")
         );
         assert_eq!(
             eq("c.yaml", "data/compose.yaml", "data/compose-reformatted.yaml"),

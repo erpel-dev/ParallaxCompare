@@ -75,7 +75,7 @@
     <span class="summary">
       {#if image.totalPixels}
         {#if image.differentPixels === 0}
-          All {image.totalPixels.toLocaleString()} pixels are identical.
+          All {image.totalPixels.toLocaleString()} pixels {image.note ? "of the first image " : ""}are identical.
         {:else}
           {image.differentPixels.toLocaleString()} of {image.totalPixels.toLocaleString()} pixels differ ({share < 0.01 ? "<0.01" : share.toFixed(2)} %)
           {#if image.bounds}· area {image.bounds[0]},{image.bounds[1]} {image.bounds[2]}×{image.bounds[3]}{/if}
