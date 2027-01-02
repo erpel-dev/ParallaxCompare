@@ -2,7 +2,7 @@
 
 About 26 minutes with the v0.0.24 Linux release binary (commit `638b5fa`): random and damaged input, checked against other programs (`git`, `patch`, `diff`, Python and JavaScript parsers). The findings describe that version; [what was changed](#fixed) is at the end.
 
-[repro.sh](repro.sh) shows the findings with the same numbers, except 15 and 17: `bash repro.sh path/to/parallax`. With a build that has the fixes, it shows the new results.
+[repro.sh](repro.sh) shows the findings with the same numbers, except 15, 17 and 18: `bash repro.sh path/to/parallax`. With a build that has the fixes, it shows the new results.
 
 ## Wrong results and crashes
 
@@ -13,6 +13,8 @@ About 26 minutes with the v0.0.24 Linux release binary (commit `638b5fa`): rando
 5. **Some image differences are not seen.** Later frames of GIF, WebP and APNG, later pages of TIFF and the low byte of 16-bit pixels are not compared: the files are ≈ similar, and a direct comparison says "identical pixels".
 
 17. **Some damaged `.xls` files end the process.** Found while checking the fixes, and in 0.0.24 too. calamine allocates a sheet by its declared size or the positions of its cells without checking them (137 GB for one changed byte), and follows a sector table that loops until the memory is full. A failed allocation cannot be caught. Not in the script.
+
+18. **A damaged `.class` file can ask for 8 GB or more.** Found while checking the fixes, and in 0.0.24 too. cafebabe reserves memory for as many entries as a switch statement says it has. Where the system does not grant that much at once, the process ends; otherwise the file is only reported as unreadable. Not in the script.
 
 ## To decide
 
@@ -42,7 +44,7 @@ About 26 minutes with the v0.0.24 Linux release binary (commit `638b5fa`): rando
 
 ## Fixed
 
-All but 13, with tests:
+All but 13 and 18, with tests:
 
 - **1** The DBC reader takes files cut anywhere. Any other reader that panics on a file now makes only that file different.
 - **2** Such names are listed and compared. Names that cannot be part of a path (`..`, and `\` on Windows) make their folder an error.
@@ -55,7 +57,7 @@ All but 13, with tests:
 - **9** Such paths are resolved before the repository is opened.
 - **10** Indentation stops growing at 64 levels.
 - **11** `build/` and `./build` mean `build`; `/build` is the one at the top.
-- **12** These entries are listed, and an error.
+- **12** These entries are listed, and an error when compared; they can be deleted. A name with `\` is not copied into an archive, where it would stand for another path.
 - **14** XML names are recognised without loading the syntax definitions.
 - **15** The tests no longer depend on the system's language.
 - **16** A large context shows the whole file, and a rewritten tar keeps the attributes, also those for all entries (`git archive` writes the commit there).
@@ -63,6 +65,8 @@ All but 13, with tests:
 - **17** The container and the sizes are checked before calamine reads the file. About 385,000 damaged `.xls`, `.doc`, `.ppt` and `.dbc` files then caused no crash. A review found one more way past the check, a row of cells that is longer than a sheet; that is closed as well.
 
 **13 is open**: the decision is made inside the merge engine (weave), and the apps only offer its result. Use `--strategy line` where that matters.
+
+**18 is open**: it is best fixed in cafebabe, where limiting the reservation to the length of the code is a small change. Checking it beforehand would need a second reader for bytecode.
 
 ## Not tested
 

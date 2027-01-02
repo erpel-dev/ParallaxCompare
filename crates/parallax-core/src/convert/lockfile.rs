@@ -414,8 +414,22 @@ fn cargo(text: &str) -> Result<Vec<Package>> {
 /// A file of a Python package, with its hash.
 #[derive(Deserialize)]
 struct HashedFile {
+    /// Its name (Poetry) or where it is downloaded (uv).
+    #[serde(default, alias = "url")]
+    file: String,
     #[serde(default)]
     hash: String,
+}
+
+impl HashedFile {
+    fn name(&self) -> &str {
+        self.file.rsplit('/').next().unwrap_or(&self.file)
+    }
+
+    /// The hash with the file it belongs to.
+    fn labelled(&self) -> String {
+        if self.hash.is_empty() { String::new() } else { format!("{} {}", self.name(), self.hash).trim().to_string() }
+    }
 }
 
 #[derive(Deserialize)]
@@ -437,12 +451,26 @@ struct PoetryFiles {
 struct PoetryMetadata {
     #[serde(default)]
     files: BTreeMap<String, Vec<HashedFile>>,
+    /// Before Poetry 1.0: the hashes without the files.
+    #[serde(default)]
+    hashes: BTreeMap<String, Vec<String>>,
+}
+
+/// The version that a file of a package is of, by its name (`foo-1.0-py3-none-any.whl`,
+/// `foo-1.0.tar.gz`): the longest that fits, as `1.0` fits `foo-1.0.1.tar.gz` too.
+fn version_of_file<'v>(file: &str, versions: &[&'v str]) -> Option<&'v str> {
+    let fits = |v: &&&str| file.contains(&format!("-{v}-")) || file.contains(&format!("-{v}."));
+    versions.iter().filter(fits).max_by_key(|v| v.len()).copied()
 }
 
 fn poetry(text: &str) -> Result<Vec<Package>> {
     let lock: TomlLock<PoetryPackage> = toml::from_str(text).map_err(|e| bad(e.message()))?;
     let old: Option<PoetryFiles> = toml::from_str(text).ok();
-    let old = old.and_then(|o| o.metadata).map(|m| m.files).unwrap_or_default();
+    let (old_files, old_hashes) = old.and_then(|o| o.metadata).map(|m| (m.files, m.hashes)).unwrap_or_default();
+    let mut versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for p in &lock.package {
+        versions.entry(p.name.clone()).or_default().push(p.version.clone());
+    }
     Ok(lock
         .package
         .into_iter()
@@ -457,9 +485,13 @@ fn poetry(text: &str) -> Result<Vec<Package>> {
                 }
                 s
             });
-            // By name only: of two versions of a package, both have the files of both.
-            let files = old.get(&p.name).into_iter().flatten().chain(&p.files);
-            let hashes: Vec<String> = files.map(|f| f.hash.clone()).collect();
+            // The old tables are by name only. Files whose version is not clear count
+            // for every version of the package.
+            let all: Vec<&str> = versions[&p.name].iter().map(String::as_str).collect();
+            let of_this = |f: &&HashedFile| version_of_file(f.name(), &all).is_none_or(|v| v == p.version);
+            let files = old_files.get(&p.name).into_iter().flatten().filter(of_this).chain(&p.files);
+            let hashes: Vec<String> =
+                files.map(HashedFile::labelled).chain(old_hashes.get(&p.name).into_iter().flatten().cloned()).collect();
             pkg(p.name, p.version, source).hashed(hashes)
         })
         .collect())
@@ -487,7 +519,7 @@ fn uv(text: &str) -> Result<Vec<Package>> {
                 (!(kind == "registry" && value == "https://pypi.org/simple")).then(|| format!("{kind} {value}"))
             });
             let files = p.sdist.into_iter().chain(p.wheels);
-            pkg(p.name, p.version.unwrap_or_default(), source).hashed(files.map(|f| f.hash))
+            pkg(p.name, p.version.unwrap_or_default(), source).hashed(files.map(|f| f.labelled()))
         })
         .collect())
 }
@@ -565,9 +597,17 @@ fn composer(data: &[u8]) -> Result<Vec<Package>> {
         .chain(lock.packages_dev)
         .map(|p| {
             // Releases are pinned by their commit as well: a tag can be moved.
-            let places = [p.source, p.dist].into_iter().flatten().collect::<Vec<_>>();
-            let commit = places.iter().find_map(|s| s.reference.clone());
-            let hashes: Vec<String> = places.into_iter().flat_map(|s| [s.shasum, s.reference]).flatten().collect();
+            let [source, dist] = [&p.source, &p.dist].map(|s| s.as_ref().and_then(|s| s.reference.clone()));
+            let commit = source.clone().or_else(|| dist.clone());
+            let mut hashes: Vec<String> = match (source, dist) {
+                // Usually the same commit; otherwise it counts which is which.
+                (Some(source), Some(dist)) if source == dist => vec![source],
+                (source, dist) => {
+                    source.map(|s| format!("source {s}")).into_iter().chain(dist.map(|d| format!("dist {d}"))).collect()
+                }
+            };
+            let sum = p.dist.and_then(|d| d.shasum).filter(|sum| !sum.is_empty());
+            hashes.extend(sum.map(|sum| format!("sha1 {sum}")));
             // A branch (`dev-main`) is shown with its commit.
             let commit = commit.filter(|_| p.version.starts_with("dev-"));
             let version = match commit {
@@ -814,15 +854,20 @@ mod tests {
         // The last digit of a long hash counts, and a checksum may be in either place.
         let sums = ["a".repeat(64), "a".repeat(63) + "b"].map(|sum| cargo(&sum));
         assert_eq!(same_packages("Cargo.lock", sums[0].0.as_bytes(), sums[0].1.as_bytes()), Some(true));
-        let composer = |dist: &str| {
+        let composer = |source: &str, dist: &str| {
             format!(
-                r#"{{"packages":[{{"name":"a/b","version":"1.0","source":{{"reference":"c1"}},"dist":{{"reference":"{dist}"}}}}]}}"#
+                r#"{{"packages":[{{"name":"a/b","version":"1.0","source":{{"reference":"{source}"}},"dist":{{"reference":"{dist}"}}}}]}}"#
             )
+        };
+        let poetry = |hash: &str| {
+            format!("[[package]]\nname = \"foo\"\nversion = \"1.0\"\n\n[metadata.hashes]\nfoo = [\"{hash}\"]\n")
         };
         let cases = cases.into_iter().chain([
             ("Cargo.lock", sums[0].0.clone(), sums[1].0.clone()),
             ("Cargo.lock", sums[0].1.clone(), sums[1].1.clone()),
-            ("composer.lock", composer("c1"), composer("c2")),
+            ("composer.lock", composer("c1", "c1"), composer("c1", "c2")),
+            ("composer.lock", composer("c1", "c2"), composer("c2", "c1")),
+            ("poetry.lock", poetry("aaaa"), poetry("bbbb")),
         ]);
         for (name, a, b) in &cases.collect::<Vec<_>>() {
             assert_eq!(same_packages(name, a.as_bytes(), a.as_bytes()), Some(true), "{name}");
@@ -854,6 +899,20 @@ mod tests {
             other[at] = if other[at] == b'0' { b'1' } else { b'0' };
             assert_eq!(same_packages(name, data, &other), Some(false), "{name}");
         }
+    }
+
+    /// Poetry moved the files of all packages from one table to each package.
+    #[test]
+    fn poetry_files_are_of_their_version() {
+        let package =
+            |version: &str, files: &str| format!("[[package]]\nname = \"foo\"\nversion = \"{version}\"\n{files}\n");
+        let file = |name: &str, hash: &str| format!("{{file = \"{name}\", hash = \"sha256:{hash}\"}}");
+        let (one, patch) = (file("foo-1.0.tar.gz", "aa"), file("foo-1.0.1-py3-none-any.whl", "bb"));
+        let old = package("1.0", "") + &package("1.0.1", "") + &format!("[metadata.files]\nfoo = [{one}, {patch}]\n");
+        let new = package("1.0", &format!("files = [{one}]")) + &package("1.0.1", &format!("files = [{patch}]"));
+        assert_eq!(same_packages("poetry.lock", old.as_bytes(), new.as_bytes()), Some(true));
+        let swapped = package("1.0", &format!("files = [{patch}]")) + &package("1.0.1", &format!("files = [{one}]"));
+        assert_eq!(same_packages("poetry.lock", new.as_bytes(), swapped.as_bytes()), Some(false));
     }
 
     #[test]

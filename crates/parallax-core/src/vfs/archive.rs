@@ -53,9 +53,14 @@ pub fn detect_format(name: &str) -> Option<ArchiveFormat> {
     })
 }
 
-/// The folder that entries are listed below whose names lead out of the archive.
-const OUTSIDE: &str = "(..)";
-const LEADS_OUT: &str = "its name leads out of the archive";
+/// The path an entry of this name is listed at: as it is, with `/` between folders,
+/// or with `(..)` for each `..` when the name leads out of the archive.
+fn listed_path(name: &str) -> String {
+    normalize(name).unwrap_or_else(|| {
+        let parts = name.split(['/', '\\']).filter(|part| !matches!(*part, "" | "."));
+        parts.map(|part| if part == ".." { "(..)" } else { part }).collect::<Vec<_>>().join("/")
+    })
+}
 
 /// Directory index shared by all formats.
 #[derive(Default)]
@@ -116,14 +121,9 @@ impl Index {
     /// Lists an entry whose name leads out of the archive (`../x`) as `(..)/x`. It is
     /// never read or written: left out, a difference in it would go unseen.
     fn refuse_name(&mut self, name: &str, size: u64, is_dir: bool) {
-        let parts: Vec<&str> = name
-            .split(['/', '\\'])
-            .filter(|part| !matches!(*part, "" | "."))
-            .map(|part| if part == ".." { OUTSIDE } else { part })
-            .collect();
         match is_dir {
-            true => self.ensure_dir(&parts.join("/"), None),
-            false => self.refuse(&parts.join("/"), size, None, LEADS_OUT),
+            true => self.ensure_dir(&listed_path(name), None),
+            false => self.refuse(&listed_path(name), size, None, "its name leads out of the archive"),
         }
     }
 

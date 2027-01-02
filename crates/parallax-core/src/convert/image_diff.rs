@@ -218,25 +218,35 @@ fn icon_entries(data: &[u8]) -> Vec<(&[u8; 16], &[u8])> {
 /// Whether two icon files hold the same images, in any order and encoding. One that
 /// cannot be decoded is compared as it is stored.
 fn same_icons(left: &[u8], right: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    // Only a hash of each image is kept, and one that several entries share is
+    // decoded once: a small file can name thousands of large images.
     let images = |data: &[u8]| {
-        let mut images: Vec<(u32, u32, Vec<u8>)> = icon_entries(data)
+        let mut known = std::collections::HashMap::new();
+        let mut images: Vec<(u32, u32, [u8; 32])> = icon_entries(data)
             .into_iter()
             .map(|(entry, image)| {
-                // As an icon file of its own, with the image right behind the directory.
-                let mut single = vec![0, 0, 1, 0, 1, 0];
-                single.extend_from_slice(&entry[..12]);
-                single.extend_from_slice(&22u32.to_le_bytes());
-                single.extend_from_slice(image);
-                match image::load_from_memory_with_format(&single, ImageFormat::Ico) {
-                    Ok(img) => (img.width(), img.height(), img.into_rgba8().into_raw()),
-                    Err(_) => (0, 0, [&entry[..8], image].concat()),
-                }
+                *known.entry(entry).or_insert_with(|| {
+                    // As an icon file of its own, with the image right behind the directory.
+                    let mut single = vec![0, 0, 1, 0, 1, 0];
+                    single.extend_from_slice(&entry[..12]);
+                    single.extend_from_slice(&22u32.to_le_bytes());
+                    single.extend_from_slice(image);
+                    match image::load_from_memory_with_format(&single, ImageFormat::Ico) {
+                        Ok(img) => (img.width(), img.height(), Sha256::digest(img.into_rgba8().as_raw()).into()),
+                        Err(_) => (0, 0, Sha256::digest([&entry[..8], image].concat()).into()),
+                    }
+                })
             })
             .collect();
         images.sort_unstable();
         images
     };
     images(left) == images(right)
+}
+
+fn are_icons(left: &[u8], right: &[u8]) -> bool {
+    [left, right].into_iter().all(|data| matches!(image::guess_format(data), Ok(ImageFormat::Ico)))
 }
 
 struct Animation<'a> {
@@ -340,7 +350,10 @@ pub fn image_diff(name: &str, left: Option<&[u8]>, right: Option<&[u8]>) -> Resu
     let mut right = right.map(load).transpose()?;
     let mut diff = ImageDiff::default();
     if let (Some((_, a, deep_a)), Some((_, b, deep_b))) = (&mut left, &mut right) {
-        if a.dimensions() != b.dimensions() {
+        if later.is_some_and(|(l, r)| are_icons(l, r) && same_icons(l, r)) {
+            // Which of several images of one size is shown depends on their order.
+            diff.total_pixels = a.width() as u64 * a.height() as u64;
+        } else if a.dimensions() != b.dimensions() {
             diff.note = Some(format!("Sizes differ: {}×{} vs {}×{}", a.width(), a.height(), b.width(), b.height()));
         } else if (a.width() as u64 * a.height() as u64) > MAX_MASK_PIXELS {
             diff.note = Some("The image is too large for a pixel comparison".into());
@@ -409,6 +422,9 @@ pub fn image_diff(name: &str, left: Option<&[u8]>, right: Option<&[u8]>) -> Resu
 
 /// Whether two encoded images have identical pixels, in every frame or page.
 pub fn pixels_equal(left: &[u8], right: &[u8]) -> Option<bool> {
+    if are_icons(left, right) {
+        return Some(same_icons(left, right));
+    }
     let (a, b) = (image::load_from_memory(left).ok()?, image::load_from_memory(right).ok()?);
     if a.color() == b.color() {
         let same = (a.width(), a.height()) == (b.width(), b.height()) && a.as_bytes() == b.as_bytes();
@@ -511,6 +527,8 @@ mod tests {
         const BLUE: [u8; 4] = [0, 0, 255, 255];
         let both = icon(&[png(16, RED), png(8, RED)]);
         assert_eq!(note(&both, &icon(&[png(8, RED), png(16, RED)])), None, "another order");
+        let (one, other) = (icon(&[png(16, RED), png(16, BLUE)]), icon(&[png(16, BLUE), png(16, RED)]));
+        assert_eq!(note(&one, &other), None, "two of one size, in another order");
         assert_eq!(note(&both, &icon(&[bmp(16, RED), bmp(8, RED)])), None, "another encoding");
         assert!(note(&both, &icon(&[png(16, RED), png(8, BLUE)])).is_some(), "the small one differs");
         assert!(note(&both, &png(16, RED).1).is_some(), "a PNG has one size");

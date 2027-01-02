@@ -12,7 +12,7 @@ use std::io::{self, Cursor, Write};
 use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime};
 
-use super::{ArchiveData, ArchiveFormat, ArchiveFs, ArchiveReader, Backend, OUTSIDE, civil_to_unix, tar_reader};
+use super::{ArchiveData, ArchiveFormat, ArchiveFs, ArchiveReader, Backend, civil_to_unix, listed_path, tar_reader};
 use crate::progress::Progress;
 use crate::vfs::{Change, Data, EntryKind, Vfs, normalize};
 use crate::{Error, Result};
@@ -38,13 +38,13 @@ impl ArchiveFs {
                 )));
             }
         }
-        // Those entries are kept as they are, so a change to them would do nothing.
-        let outside = |path: &str| is_within(path, OUTSIDE) && self.index.dirs.contains_key(OUTSIDE);
-        if let Some(path) = edits.removed.iter().chain(edits.puts.iter().map(|p| &p.path)).find(|p| outside(p)) {
+        // A `\` is part of a name on other systems and separates folders in archives:
+        // such an entry would be read back as another one.
+        if let Some(put) = edits.puts.iter().find(|p| normalize(&p.path).as_ref() != Some(&p.path)) {
             return Err(Error::Unsupported(format!(
-                "{path} in {} cannot be changed: {}",
-                self.label(),
-                super::LEADS_OUT
+                "{} cannot be stored in {}: in an archive, this name stands for another path",
+                put.path,
+                self.label()
             )));
         }
         progress.expect(edits.puts.len() as u64);
@@ -97,10 +97,10 @@ impl Edits {
 
     /// Whether the old entry named `name` (as stored) is left out.
     fn drops(&self, name: &str) -> bool {
-        // Entries whose names cannot be shown are kept as they are.
-        let Some(path) = normalize(name).filter(|p| !p.is_empty()) else {
+        let path = listed_path(name);
+        if path.is_empty() {
             return false;
-        };
+        }
         self.replaced.contains(&path) || self.removed.iter().any(|r| is_within(&path, r))
     }
 }
@@ -312,6 +312,8 @@ fn cancelled_or(progress: &Progress, e: impl std::fmt::Display) -> Error {
 fn write_tar(data: &ArchiveData, format: ArchiveFormat, edits: &Edits, progress: &Progress) -> Result<Vec<u8>> {
     let mut old = tar::Archive::new(tar_reader(data, format)?);
     let mut tar = tar::Builder::new(Vec::new());
+    // Names of the attributes that hold for all entries, unless they have their own.
+    let mut global = std::collections::BTreeSet::new();
     for entry in old.entries().map_err(Error::archive)? {
         progress.advance(1)?;
         let mut entry = entry.map_err(Error::archive)?;
@@ -321,7 +323,16 @@ fn write_tar(data: &ArchiveData, format: ArchiveFormat, edits: &Edits, progress:
             // Attributes of all entries after it, and what `git archive` writes the
             // commit into: copied as it is, in its place.
             let header = entry.header().clone();
-            tar.append(&header, &mut entry).map_err(Error::archive)?;
+            let mut records = Vec::new();
+            io::Read::read_to_end(&mut entry, &mut records).map_err(Error::archive)?;
+            for record in tar::PaxExtensions::new(&records).flatten() {
+                if let Ok(key) = record.key()
+                    && !matches!(key, "comment" | "charset" | "hdrcharset")
+                {
+                    global.insert(key.to_string());
+                }
+            }
+            tar.append(&header, &records[..]).map_err(Error::archive)?;
             continue;
         }
         if edits.drops(&path.to_string_lossy()) {
@@ -364,7 +375,25 @@ fn write_tar(data: &ArchiveData, format: ArchiveFormat, edits: &Edits, progress:
     for put in &edits.puts {
         progress.advance(1)?;
         let mut header = tar::Header::new_gnu();
-        header.set_mtime(put.mtime.map_or(now, |t| t.max(0) as u64));
+        let mtime = put.mtime.map_or(now, |t| t.max(0) as u64);
+        header.set_mtime(mtime);
+        if !global.is_empty() {
+            // What the header says, as records, which count more than the global ones;
+            // an empty value takes an attribute away.
+            let own = global.iter().map(|key| {
+                let value = match key.as_str() {
+                    "mtime" => mtime.to_string().into_bytes(),
+                    "uid" | "gid" => b"0".to_vec(),
+                    "size" => if put.kind == EntryKind::File { put.data.len() } else { 0 }.to_string().into_bytes(),
+                    "path" => put.path.clone().into_bytes(),
+                    "linkpath" if put.kind == EntryKind::Symlink => put.data.to_vec(),
+                    _ => Vec::new(),
+                };
+                (key.as_str(), value)
+            });
+            let own: Vec<(&str, Vec<u8>)> = own.collect();
+            tar.append_pax_extensions(own.iter().map(|(k, v)| (*k, v.as_slice()))).map_err(Error::archive)?;
+        }
         match put.kind {
             EntryKind::Dir => {
                 header.set_entry_type(tar::EntryType::Directory);

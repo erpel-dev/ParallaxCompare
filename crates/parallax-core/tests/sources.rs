@@ -2545,9 +2545,25 @@ fn archive_entries_that_cannot_be_compared_are_errors() {
     fs::write(&zip, zip_bytes(&[("ok", "1"), ("../up", "1")])).unwrap();
     let source = SourceSpec::parse(&zip.display().to_string()).open(SourceOptions::default()).unwrap();
     assert!(source.vfs.read(&source.path("(..)/up")).is_err());
-    let before = fs::read(&zip).unwrap();
-    assert!(delete(&source, "(..)/up").is_err() && delete(&source, "(..)").is_err(), "nothing would happen");
-    assert_eq!(fs::read(&zip).unwrap(), before);
+    // Such a row can be deleted, like an entry that really has that name.
+    delete(&source, "(..)/up").unwrap();
+    let mut names: Vec<String> = zip::ZipArchive::new(fs::File::open(&zip).unwrap())
+        .unwrap()
+        .file_names()
+        .map(|n| n.unwrap().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["ok"]);
+    fs::write(&zip, zip_bytes(&[("ok", "1"), ("(..)/real", "1"), ("a/../x", "1"), ("a/b", "1")])).unwrap();
+    source.vfs.changed("");
+    delete(&source, "(..)/real").unwrap();
+    delete(&source, "a").unwrap();
+    let names: Vec<String> = zip::ZipArchive::new(fs::File::open(&zip).unwrap())
+        .unwrap()
+        .file_names()
+        .map(|n| n.unwrap().into_owned())
+        .collect();
+    assert_eq!(names, ["ok"], "the folder goes with what is listed in it");
 }
 
 /// Rewriting a tar keeps the extended attributes of the entries that stay.
@@ -2616,4 +2632,69 @@ fn tar_rewrite_keeps_global_headers() {
         entries.push((entry.header().entry_type(), data));
     }
     assert_eq!(entries, [(tar::EntryType::XGlobalHeader, record.to_vec()), (tar::EntryType::Regular, b"1".to_vec())]);
+}
+
+/// A `\\` in a name separates folders in an archive: the entry would come back as
+/// another one, so it is not written, and the archive stays as it is.
+#[test]
+#[cfg(unix)]
+fn names_that_archives_cannot_hold_are_not_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("to.zip"));
+    write(&from, &[("dir/a\\..\\b", "1"), ("dir/ok", "1"), ("two/a\\b", "1")]);
+    fs::write(&to, zip_bytes(&[("in", "1")])).unwrap();
+    let spec = |p: &Path| SourceSpec::parse(&p.display().to_string());
+    let (l, r) = open_pair(&spec(&from), &spec(&to), SourceOptions::default(), false).unwrap();
+    let before = fs::read(&to).unwrap();
+    for folder in ["dir", "two"] {
+        let error = copy(&l, &r, folder).unwrap_err().to_string();
+        assert!(error.contains("cannot be stored"), "{error}");
+    }
+    assert_eq!(fs::read(&to).unwrap(), before);
+    // Another folder takes them.
+    let other = dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let (l, r) = open_pair(&spec(&from), &spec(&other), SourceOptions::default(), false).unwrap();
+    assert_eq!(copy(&l, &r, "dir").unwrap(), 2);
+    assert!(other.join("dir/a\\..\\b").is_file());
+}
+
+/// Attributes for all entries of a tar do not change what is written anew.
+#[test]
+fn global_tar_attributes_are_not_those_of_new_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, path) = (dir.path().join("l"), dir.path().join("a.tar"));
+    write(&folder, &[("old", "22"), ("new", "333")]);
+    let records = b"13 mtime=555\n13 uname=bob\n";
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut global = tar::Header::new_ustar();
+    global.set_path("pax_global_header").unwrap();
+    global.set_entry_type(tar::EntryType::XGlobalHeader);
+    global.set_size(records.len() as u64);
+    global.set_cksum();
+    builder.append(&global, &records[..]).unwrap();
+    for name in ["keep", "old"] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        builder.append_data(&mut header, name, &b"1"[..]).unwrap();
+    }
+    fs::write(&path, builder.into_inner().unwrap()).unwrap();
+    let spec = |p: &Path| SourceSpec::parse(&p.display().to_string());
+    let (l, r) = open_pair(&spec(&folder), &spec(&path), SourceOptions::default(), false).unwrap();
+    for name in ["old", "new"] {
+        copy(&l, &r, name).unwrap();
+    }
+    let mut archive = tar::Archive::new(fs::File::open(&path).unwrap());
+    let mut own = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.header().entry_type().is_pax_global_extensions() {
+            continue;
+        }
+        let (name, mtime) = (entry.path().unwrap().display().to_string(), entry.header().mtime().unwrap());
+        let records = entry.pax_extensions().unwrap().into_iter().flatten().map(|r| r.unwrap());
+        let records: Vec<String> = records.map(|r| format!("{}={}", r.key().unwrap(), r.value().unwrap())).collect();
+        own.push((name, records == [format!("mtime={mtime}"), "uname=".into()]));
+    }
+    assert_eq!(own, [("keep".to_string(), false), ("old".to_string(), true), ("new".to_string(), true)]);
 }
