@@ -57,10 +57,10 @@ All but 13 and 18, with tests:
 - **9** Such paths are resolved before the repository is opened.
 - **10** Indentation stops growing at 64 levels.
 - **11** `build/` and `./build` mean `build`; `/build` is the one at the top.
-- **12** These entries are listed, and an error when compared; they can be deleted, unless another entry is really named like the row. A name with `\` is not copied into an archive, where it would stand for another path.
+- **12** These entries are listed, and an error when compared; they can be deleted, unless another entry is really named like the row. A name with `\` is not copied into an archive, where it would stand for another path. In tars, entries of an unknown type and names that are not valid UTF-8 are errors too.
 - **14** XML names are recognised without loading the syntax definitions.
 - **15** The tests no longer depend on the system's language.
-- **16** A large context shows the whole file, and a rewritten tar keeps the attributes, also those for all entries (`git archive` writes the commit there).
+- **16** A large context shows the whole file, and a rewritten tar keeps the attributes, also those for all entries (`git archive` writes the commit there), names as they are written, sizes that are in a record only (such entries were damaged before), and the data of hard links.
 
 - **17** The container and the sizes are checked before calamine reads the file. About 385,000 damaged `.xls`, `.doc`, `.ppt` and `.dbc` files then caused no crash. A review found one more way past the check, a row of cells that is longer than a sheet; that is closed as well.
 

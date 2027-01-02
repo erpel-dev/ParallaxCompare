@@ -204,12 +204,14 @@ fn holds_several(data: &[u8], format: ImageFormat) -> bool {
 }
 
 /// The images of an icon file, each with its entry in the directory; `None` when
-/// the file ends before one of them does.
+/// there are none, one is empty, or the file ends before one of them does.
 fn icon_entries(data: &[u8]) -> Option<Vec<(&[u8; 16], &[u8])>> {
     let count = data.get(4..6).map(|n| u16::from_le_bytes([n[0], n[1]]) as usize)?;
     let entries = data.get(6..)?.as_chunks::<16>().0.get(..count)?;
     let number = |e: &[u8; 16], at: usize| u32::from_le_bytes([e[at], e[at + 1], e[at + 2], e[at + 3]]) as usize;
-    entries.iter().map(|e| Some((e, data.get(number(e, 12)..)?.get(..number(e, 8))?))).collect()
+    let image = |e| data.get(number(e, 12)..)?.get(..number(e, 8)).filter(|image| !image.is_empty());
+    let images: Option<Vec<_>> = entries.iter().map(|e| Some((e, image(e)?))).collect();
+    images.filter(|images| !images.is_empty())
 }
 
 /// Whether two icon files hold the same images, in any order and encoding. One that
@@ -296,6 +298,15 @@ fn same_frames(mut left: Animation<'_>, mut right: Animation<'_>) -> bool {
     }
 }
 
+/// The pixels of the current page, of all its colour planes: a file can store them one
+/// after the other, and the decoder leaves out what is over its limit.
+fn page_bytes(page: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
+    let mut pixels = tiff::decoder::DecodingResult::U8(Vec::new());
+    let layout = page.read_image_to_buffer(&mut pixels).ok()?;
+    let bytes = pixels.as_buffer(0).as_bytes().to_vec();
+    (bytes.len() >= layout.complete_len).then_some(bytes)
+}
+
 /// Whether the pages of two TIFF files are the same; `None` when one cannot be read.
 fn same_pages(left: &[u8], right: &[u8]) -> Option<bool> {
     let open = |data| tiff::decoder::Decoder::new(Cursor::new(data)).ok();
@@ -310,7 +321,7 @@ fn same_pages(left: &[u8], right: &[u8]) -> Option<bool> {
         r.next_image().ok()?;
         if l.dimensions().ok()? != r.dimensions().ok()?
             || l.colortype().ok()? != r.colortype().ok()?
-            || l.read_image().ok()?.as_buffer(0).as_bytes() != r.read_image().ok()?.as_buffer(0).as_bytes()
+            || page_bytes(&mut l)? != page_bytes(&mut r)?
         {
             return Some(false);
         }
@@ -530,6 +541,11 @@ mod tests {
         assert_eq!(note(&both, &icon(&[bmp(16, RED), bmp(8, RED)])), None, "another encoding");
         assert!(note(&both, &icon(&[png(16, RED), png(8, BLUE)])).is_some(), "the small one differs");
         assert!(note(&both, &png(16, RED).1).is_some(), "a PNG has one size");
+        // No image at all, with something else behind.
+        let none = |rest: &[u8]| [&[0, 0, 1, 0, 0, 0], rest].concat();
+        assert_eq!(pixels_equal(&none(b"AAAA"), &none(b"BBBB")), Some(false));
+        let empty = |rest: &[u8]| [icon(&[(16, Vec::new())]), rest.to_vec()].concat();
+        assert_eq!(pixels_equal(&empty(b"AAAA"), &empty(b"BBBB")), Some(false));
         // The second image is cut, or is no image, and differs in what is there.
         for declared in [100u32, 4] {
             let with = |rest: &[u8; 4]| {
@@ -565,6 +581,52 @@ mod tests {
         assert_eq!(note(&tiff(&[1, 2]), &tiff(&[1, 2])), None);
         assert!(note(&tiff(&[1, 2]), &tiff(&[1, 3])).is_some());
         assert!(note(&tiff(&[1, 2]), &tiff(&[1])).is_some());
+    }
+
+    /// Pages that store red, green and blue one after the other.
+    #[test]
+    fn all_planes_of_later_pages_count() {
+        let tiff = |pages: &[[u8; 3]]| {
+            let mut out = b"II*\0\x08\0\0\0".to_vec();
+            for (i, planes) in pages.iter().enumerate() {
+                let at = out.len() as u32;
+                let fields = 10u32;
+                let behind = at + 2 + 12 * fields + 4;
+                // Bits per sample, where the planes are, their sizes, and the planes.
+                let (bits, offsets, counts, pixels) = (behind, behind + 6, behind + 18, behind + 30);
+                let end = pixels + 12;
+                out.extend((fields as u16).to_le_bytes());
+                let (short, long) = (3u16, 4u16);
+                for (tag, kind, count, value) in [
+                    (256u16, short, 1u32, 2u32),
+                    (257, short, 1, 2),
+                    (258, short, 3, bits),
+                    (259, short, 1, 1),
+                    (262, short, 1, 2),
+                    (273, long, 3, offsets),
+                    (277, short, 1, 3),
+                    (278, short, 1, 2),
+                    (279, long, 3, counts),
+                    (284, short, 1, 2),
+                ] {
+                    out.extend(tag.to_le_bytes());
+                    out.extend(kind.to_le_bytes());
+                    out.extend(count.to_le_bytes());
+                    out.extend(value.to_le_bytes());
+                }
+                out.extend(if i + 1 < pages.len() { end } else { 0 }.to_le_bytes());
+                out.extend([8u16; 3].iter().flat_map(|b| b.to_le_bytes()));
+                out.extend((0..3).flat_map(|p| (pixels + 4 * p).to_le_bytes()));
+                out.extend([4u32; 3].iter().flat_map(|n| n.to_le_bytes()));
+                out.extend(planes.iter().flat_map(|&p| [p; 4]));
+            }
+            out
+        };
+        let two = tiff(&[[1, 5, 9], [1, 10, 20]]);
+        assert_eq!(load(&two).unwrap().1.get_pixel(0, 0).0, [1, 5, 9, 255], "a valid image");
+        assert_eq!(note(&two, &two), None);
+        assert!(note(&two, &tiff(&[[1, 5, 9], [1, 30, 20]])).is_some(), "the green of the second page");
+        assert!(note(&two, &tiff(&[[1, 5, 9], [1, 10, 21]])).is_some(), "the blue of the second page");
     }
 
     #[test]

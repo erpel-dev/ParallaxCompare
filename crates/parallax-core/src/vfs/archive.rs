@@ -79,6 +79,8 @@ struct Index {
     /// entries with a folder `(..)`: in both, a row stands for two entries.
     outside: HashSet<String>,
     named_alike: HashSet<String>,
+    /// Listed paths of entries whose names are not valid UTF-8.
+    unreadable_names: HashSet<String>,
 }
 
 impl Index {
@@ -639,7 +641,17 @@ fn open_tar(data: ArchiveData, format: ArchiveFormat, index: &mut Index) -> Resu
     let mut archive = tar::Archive::new(tar_reader(&data, format)?);
     for entry in archive.entries().map_err(Error::archive)? {
         let mut entry = entry.map_err(Error::archive)?;
-        let Some(name) = entry.path().ok().map(|p| p.to_string_lossy().into_owned()) else { continue };
+        let (name, readable) = match std::str::from_utf8(&entry.path_bytes()) {
+            Ok(name) => (name.to_string(), true),
+            Err(_) => (String::from_utf8_lossy(&entry.path_bytes()).into_owned(), false),
+        };
+        if !readable {
+            // Shown with replacement characters, two such names could look like one.
+            let path = listed_path(&name);
+            index.refuse(&path, entry.size(), None, "its name is not valid UTF-8");
+            index.unreadable_names.insert(path);
+            continue;
+        }
         let Some(path) = normalize(&name) else {
             index.refuse_name(&name, entry.size(), entry.header().entry_type().is_dir());
             continue;
@@ -704,7 +716,18 @@ fn open_tar(data: ArchiveData, format: ArchiveFormat, index: &mut Index) -> Resu
                 index.refuse(&path, 0, mtime, "not a regular file (named pipe)");
                 continue;
             }
-            _ => continue,
+            // Attributes of all entries, and the label of a volume, are no entries.
+            tar::EntryType::XGlobalHeader => continue,
+            other if other.as_byte() == b'V' => continue,
+            // A folder with a list of its files, in incremental backups of GNU tar.
+            other if other.as_byte() == b'D' => {
+                index.ensure_dir(&path, mtime);
+                continue;
+            }
+            _ => {
+                index.refuse(&path, entry.size(), mtime, "an entry of an unknown type");
+                continue;
+            }
         };
         let size = content.len();
         let entry_kind = match kind {

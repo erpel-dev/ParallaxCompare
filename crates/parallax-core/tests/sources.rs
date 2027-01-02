@@ -2722,3 +2722,120 @@ fn global_tar_attributes_are_not_those_of_new_entries() {
     }
     assert_eq!(own, [("keep".to_string(), false), ("old".to_string(), true), ("new".to_string(), true)]);
 }
+
+/// A tar with the bytes of each name and its type as given, which `tar` itself refuses.
+fn raw_tar(entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, kind, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
+        header.set_entry_type(tar::EntryType::new(*kind));
+        header.set_size(data.len() as u64);
+        header.set_mode(0o640);
+        header.set_mtime(77);
+        header.set_cksum();
+        builder.append(&header, *data).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+/// Entries that lead out of a tar stay as they are when something else changes.
+#[test]
+fn a_tar_with_unsafe_names_can_be_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.tar");
+    let long = format!("../{}", "n".repeat(150));
+    let mut builder =
+        tar::Builder::new(raw_tar(&[(b"ok", b'0', b"1"), (b"../x", b'0', b"out"), (b"/abs", b'0', b"abs")]));
+    builder.append_pax_extensions([("path", long.as_bytes())]).unwrap();
+    let mut data = builder.into_inner().unwrap();
+    // The archives one after the other, without the end of the first ones.
+    let first = raw_tar(&[(b"ok", b'0', b"1"), (b"../x", b'0', b"out"), (b"/abs", b'0', b"abs")]).len() - 1024;
+    data.drain(first..first + 1024);
+    data.truncate(data.len() - 1024);
+    data.extend(raw_tar(&[(b"../short", b'0', b"long"), (b"../y", b'0', b"y")]));
+    fs::write(&path, data).unwrap();
+    let names = || -> Vec<(String, u64, u64)> {
+        let mut archive = tar::Archive::new(fs::File::open(&path).unwrap());
+        let entries = archive.entries().unwrap().map(|e| e.unwrap());
+        entries.map(|e| (e.path().unwrap().display().to_string(), e.size(), e.header().mtime().unwrap())).collect()
+    };
+    let entry = |name: &str, size: u64| (name.to_string(), size, 77);
+    assert_eq!(names(), [entry("ok", 1), entry("../x", 3), entry("/abs", 3), entry(&long, 4), entry("../y", 1)]);
+    let source = SourceSpec::parse(&path.display().to_string()).open(SourceOptions::default()).unwrap();
+    delete(&source, "ok").unwrap();
+    assert_eq!(names(), [entry("../x", 3), entry("/abs", 3), entry(&long, 4), entry("../y", 1)]);
+    delete(&source, "(..)/x").unwrap();
+    assert_eq!(names(), [entry("/abs", 3), entry(&long, 4), entry("../y", 1)]);
+    delete(&source, "abs").unwrap();
+    assert_eq!(names(), [entry(&long, 4), entry("../y", 1)]);
+}
+
+/// Nothing that a tar holds is left out without a word.
+#[test]
+fn unusual_tar_entries_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let tar = |name: &str, entries: &[(&[u8], u8, &[u8])]| {
+        let path = dir.path().join(name);
+        fs::write(&path, raw_tar(entries)).unwrap();
+        path.display().to_string()
+    };
+    let opts = CompareOptions::default();
+    let list = statuses(&tar("a.tar", &[(b"z", b'Z', b"1")]), &tar("b.tar", &[(b"z", b'Z', b"2")]), &opts);
+    assert_eq!(status_of(&list, "z"), Status::Error);
+    let (a, b) = (
+        tar("c.tar", &[(b"\xff", b'0', b"1"), (b"ok", b'0', b"1")]),
+        tar("d.tar", &[(b"\xfe", b'0', b"1"), (b"ok", b'0', b"1")]),
+    );
+    let list = statuses(&a, &b, &opts);
+    assert_eq!(status_of(&list, "\u{fffd}"), Status::Error);
+    assert_eq!(status_of(&list, "ok"), Status::Same);
+    let source = SourceSpec::parse(&a).open(SourceOptions::default()).unwrap();
+    assert!(delete(&source, "\u{fffd}").is_err(), "which entry is not clear");
+    // What belongs to the archive, and the folders of incremental backups.
+    let label = tar("e.tar", &[(b"label", b'V', b""), (b"d", b'D', b"Yf\0\0"), (b"d/f", b'0', b"1")]);
+    let plain = tar("f.tar", &[(b"d/f", b'0', b"1")]);
+    assert_eq!(statuses(&label, &plain, &opts), [("d".to_string(), Status::Same), ("d/f".to_string(), Status::Same)]);
+}
+
+/// A size can be in a record before the entry, with none in its header, and a hard
+/// link can hold the data of its file: both are whole after a rewrite.
+#[test]
+fn tar_rewrite_keeps_sizes_in_records_and_links_with_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.tar");
+    let mut data = Vec::new();
+    let mut add = |name: &str, kind: u8, size: u64, content: &[u8]| {
+        let mut header = tar::Header::new_ustar();
+        header.set_path(name).unwrap();
+        header.set_entry_type(tar::EntryType::new(kind));
+        header.set_size(size);
+        header.set_mode(0o644);
+        if kind == b'1' {
+            header.set_link_name("foo").unwrap();
+        }
+        header.set_cksum();
+        data.extend_from_slice(header.as_bytes());
+        data.extend_from_slice(content);
+        data.resize(data.len().next_multiple_of(512), 0);
+    };
+    add("records", b'x', 9, b"9 size=5\n");
+    add("foo", b'0', 0, b"hello");
+    add("link", b'1', 5, b"hello");
+    add("gone", b'0', 1, b"1");
+    add("last", b'0', 1, b"2");
+    data.resize(data.len() + 1024, 0);
+    fs::write(&path, data).unwrap();
+    let source = SourceSpec::parse(&path.display().to_string()).open(SourceOptions::default()).unwrap();
+    delete(&source, "gone").unwrap();
+    let mut archive = tar::Archive::new(fs::File::open(&path).unwrap());
+    let mut seen = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
+        seen.push((entry.path().unwrap().display().to_string(), entry.header().size().unwrap(), content));
+    }
+    let entry = |name: &str, content: &str| (name.to_string(), content.len() as u64, content.to_string());
+    assert_eq!(seen, [entry("foo", "hello"), entry("link", "hello"), entry("last", "2")]);
+}

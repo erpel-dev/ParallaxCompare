@@ -835,7 +835,7 @@ struct Renders {
 impl Renders {
     /// Whether both sides render, and render the same.
     fn equal(&mut self, view: View, name: &str, left: &[u8], right: &[u8]) -> Option<bool> {
-        let render = |data| render_ignoring(view, name, data, self.arxml).ok();
+        let render = |data| unpanicked(|| render_ignoring(view, name, data, self.arxml).ok()).flatten();
         let (a, b) = self.done.entry(view).or_insert_with(|| (render(left), render(right)));
         Some(a.as_ref()? == b.as_ref()?)
     }

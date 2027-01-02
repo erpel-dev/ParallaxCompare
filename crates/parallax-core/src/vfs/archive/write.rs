@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::io::{self, Cursor, Write};
 use std::num::NonZeroU64;
+use std::path::Component;
 use std::time::{Duration, SystemTime};
 
 use super::{ArchiveData, ArchiveFormat, ArchiveFs, ArchiveReader, Backend, civil_to_unix, listed_path, tar_reader};
@@ -49,10 +50,11 @@ impl ArchiveFs {
         }
         // One row for an entry that leads out of the archive and one that is really
         // named so: which of them is meant is not clear.
-        let both = self.index.outside.intersection(&self.index.named_alike);
+        // So it is for names that only look alike, with characters that cannot be shown.
+        let both = self.index.outside.intersection(&self.index.named_alike).chain(&self.index.unreadable_names);
         if let Some(path) = both.into_iter().find(|path| edits.names(path)) {
             return Err(Error::Unsupported(format!(
-                "{path} stands for several entries of {}; it is not changed",
+                "{path} can stand for several entries of {}; it is not changed",
                 self.label()
             )));
         }
@@ -366,20 +368,39 @@ fn write_tar(data: &ArchiveData, format: ArchiveFormat, edits: &Edits, progress:
                 }
             }
         }
+        // A name that leads out of the archive is kept, but the library does not write
+        // one (and `./a` as `a`): the entry is copied as it is stored. What of its name or target is not
+        // in its header, as they are long, goes into records.
+        // So is a hard link that holds the data of its file, which is written without.
+        let is_link = entry_type.is_symlink() || entry_type.is_hard_link();
+        let plain = path.components().all(|c| matches!(c, Component::Normal(_))) && !(is_link && entry.size() > 0);
+        if !plain {
+            let (name, target) = (entry.path_bytes().into_owned(), entry.link_name_bytes().map(|t| t.into_owned()));
+            if name != *entry.header().path_bytes() {
+                records.push(("path".into(), name));
+            }
+            if let Some(target) = target.filter(|t| entry.header().link_name_bytes().is_none_or(|own| own != *t)) {
+                records.push(("linkpath".into(), target));
+            }
+        }
         if !records.is_empty() {
             tar.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
                 .map_err(Error::archive)?;
         }
         let mut header = entry.header().clone();
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
+        if entry_type.is_gnu_sparse() {
+            // Reading fills in the holes, so the copy is a plain file.
+            header.set_entry_type(tar::EntryType::Regular);
+        }
+        // The size that counts can be in a record, which is not written again.
+        header.set_size(entry.size());
+        if !plain {
+            header.set_cksum();
+            tar.append(&header, &mut entry)
+        } else if is_link {
             let target = entry.link_name().map_err(Error::archive)?.unwrap_or_default().into_owned();
             tar.append_link(&mut header, &path, &target)
         } else {
-            if entry_type.is_gnu_sparse() {
-                // Reading fills in the holes, so the copy is a plain file.
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_size(entry.size());
-            }
             tar.append_data(&mut header, &path, &mut entry)
         }
         .map_err(Error::archive)?;

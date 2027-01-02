@@ -126,14 +126,16 @@ impl<'a> Iterator for JsonTokens<'a> {
 /// Whether two JSON files hold the same data, whatever their formatting and key
 /// order; `None` when one is not JSON. Numbers count with every digit (and `1` is
 /// not `1.0`), although values of 64 bits cannot tell them apart. Files where an
-/// object has a key twice are not the same as any other: values keep one of them.
+/// object has a key twice are the same only when nothing but spacing differs: values
+/// keep one of the two.
 pub fn same_json(left: &[u8], right: &[u8]) -> Option<bool> {
     let parse = |data: &[u8]| serde_json::from_slice::<serde_json::Value>(data).ok();
     if parse(left)? != parse(right)? {
         return Some(false);
     }
     if [left, right].into_iter().any(has_repeated_key) {
-        return Some(false);
+        let tokens = |data| std::str::from_utf8(data).ok().map(|text| JsonTokens { text, at: 0 });
+        return Some(tokens(left)?.eq(tokens(right)?));
     }
     // The values have the same types at each place, so numbers turned into strings
     // cannot be taken for strings of the other side.
@@ -234,6 +236,7 @@ mod tests {
         assert_eq!(same("[1", "[1"), None);
         assert_eq!(same("[0.0]", "[-0.0]"), same("[0.0,1e9]", "[-0.0,1e9]"));
         assert_eq!(same(r#"{"x":0,"x":2}"#, r#"{"x":1,"x":2}"#), Some(false));
+        assert_eq!(same(r#"{"x":0,"x":2}"#, r#"{ "x": 0, "x": 2 }"#), Some(true));
         assert_eq!(same(r#"{"x":0,"\u0078":2}"#, r#"{"x":2}"#), Some(false));
         assert_eq!(same(r#"[{"x":1},{"x":{"x":1}}]"#, r#"[ {"x":1}, {"x":{"x":1}} ]"#), Some(true));
     }
