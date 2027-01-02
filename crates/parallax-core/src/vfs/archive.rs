@@ -64,6 +64,8 @@ struct Index {
     /// Paths that several entries share, with how many: extraction would keep
     /// the last, so the earlier ones would go unseen in a comparison.
     repeated: HashMap<String, u32>,
+    /// Entries that are listed but cannot be compared, with the reason.
+    refused: HashMap<String, &'static str>,
 }
 
 impl Index {
@@ -105,6 +107,22 @@ impl Index {
             }
             prefix = dir;
         }
+    }
+
+    /// Lists an entry whose name leads out of the archive (`../x`) as `(..)/x`. It is
+    /// never read or written: left out, a difference in it would go unseen.
+    fn refuse_name(&mut self, name: &str, size: u64, mtime: Option<i64>) {
+        let parts: Vec<&str> = name
+            .split(['/', '\\'])
+            .filter(|part| !matches!(*part, "" | "."))
+            .map(|part| if part == ".." { "(..)" } else { part })
+            .collect();
+        self.refuse(&parts.join("/"), size, mtime, "its name leads out of the archive");
+    }
+
+    fn refuse(&mut self, path: &str, size: u64, mtime: Option<i64>, why: &'static str) {
+        self.add_file(path, EntryKind::File, size, mtime, None, None);
+        self.refused.insert(path.to_string(), why);
     }
 
     /// Records that `n` entries share the file `path`, which [`add_file`](Self::add_file)
@@ -453,7 +471,11 @@ fn open_zip(data: ArchiveData, index: &mut Index) -> Result<Backend> {
     for i in 0..archive.len() {
         // Central metadata is sufficient; do not seek to every local member header.
         let file = archive.by_index_data(i).map_err(Error::archive)?;
-        let Some(path) = file.name().ok().and_then(|n| normalize(&n)) else {
+        let Ok(name) = file.name() else { continue };
+        let Some(path) = normalize(&name) else {
+            if !file.is_dir() {
+                index.refuse_name(&name, file.size(), None);
+            }
             continue;
         };
         if path.is_empty() {
@@ -514,6 +536,9 @@ fn open_7z(data: ArchiveData, index: &mut Index, label: &str) -> Result<Backend>
     let mut index_of = HashMap::new();
     for (i, file) in archive.files.iter().enumerate() {
         let Some(path) = normalize(&file.name) else {
+            if !file.is_directory && !file.is_anti_item {
+                index.refuse_name(&file.name, file.size, None);
+            }
             continue;
         };
         if path.is_empty() || file.is_anti_item {
@@ -592,7 +617,11 @@ fn open_tar(data: ArchiveData, format: ArchiveFormat, index: &mut Index) -> Resu
     let mut archive = tar::Archive::new(tar_reader(&data, format)?);
     for entry in archive.entries().map_err(Error::archive)? {
         let mut entry = entry.map_err(Error::archive)?;
-        let Some(path) = entry.path().ok().and_then(|p| normalize(&p.to_string_lossy())) else {
+        let Some(name) = entry.path().ok().map(|p| p.to_string_lossy().into_owned()) else { continue };
+        let Some(path) = normalize(&name) else {
+            if !entry.header().entry_type().is_dir() {
+                index.refuse_name(&name, entry.size(), None);
+            }
             continue;
         };
         if path.is_empty() {
@@ -645,6 +674,14 @@ fn open_tar(data: ArchiveData, format: ArchiveFormat, index: &mut Index) -> Resu
                 let buf = target.unwrap_or_default().into_bytes();
                 count(&mut expanded, buf.len() as u64, limit)?;
                 TarContent::Bytes(Arc::new(buf))
+            }
+            tar::EntryType::Char | tar::EntryType::Block => {
+                index.refuse(&path, 0, mtime, "not a regular file (device)");
+                continue;
+            }
+            tar::EntryType::Fifo => {
+                index.refuse(&path, 0, mtime, "not a regular file (named pipe)");
+                continue;
             }
             _ => continue,
         };
@@ -993,9 +1030,13 @@ impl ArchiveFs {
         block.get(data, archive, b, path, threads)
     }
 
-    /// Fails for a path that several entries of the archive share: which one
-    /// counts is not clear, and comparing only one would hide the others.
-    fn unambiguous(&self, path: &str) -> Result<()> {
+    /// Fails for an entry that is listed but not read, and for a path that several
+    /// entries of the archive share: which one counts is not clear, and comparing
+    /// only one would hide the others.
+    fn readable(&self, path: &str) -> Result<()> {
+        if let Some(why) = self.index.refused.get(path) {
+            return Err(Error::Unsupported(format!("{}: {why}", join(&self.label, path))));
+        }
         match self.index.repeated.get(path) {
             Some(n) => Err(Error::Unsupported(format!(
                 "{} holds {n} entries named {path}; they are not compared, as only one of them could be",
@@ -1033,7 +1074,7 @@ impl Vfs for ArchiveFs {
 
     fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
         check_rel(path)?;
-        self.unambiguous(path)?;
+        self.readable(path)?;
         if let Backend::SevenZ { index_of, .. } = &self.backend
             && let Some(block) = self.solid_block_of(path)
         {
@@ -1098,7 +1139,7 @@ impl Vfs for ArchiveFs {
 
     fn read(&self, path: &str) -> Result<Data> {
         check_rel(path)?;
-        self.unambiguous(path)?;
+        self.readable(path)?;
         let not_found = || Error::NotFound(join(&self.label, path));
         match &self.backend {
             Backend::Zip { archive, index_of } => {

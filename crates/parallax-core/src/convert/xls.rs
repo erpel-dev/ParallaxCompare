@@ -10,9 +10,59 @@ use calamine::{Data, Reader, Xls};
 use crate::{Error, Result};
 
 pub fn text(data: &[u8]) -> Result<String> {
+    if !sheet_sizes_fit(data)? {
+        return Err(Error::Unsupported("the .xls file is damaged: a sheet is larger than the format allows".into()));
+    }
     // A parser bug on a damaged file must not take the app down.
     std::panic::catch_unwind(|| read(data))
         .map_err(|_| Error::Unsupported("the .xls file could not be parsed".into()))?
+}
+
+/// Whether the sheets are of a possible size, in what they declare (the DIMENSIONS
+/// record) and by the positions of their cells: calamine allocates the whole
+/// rectangle, and an allocation that fails ends the process.
+fn sheet_sizes_fit(data: &[u8]) -> Result<bool> {
+    use std::io::Read;
+    const MAX_ROWS: u32 = 65_536;
+    const MAX_COLUMNS: u32 = 256;
+    // This also refuses a file whose sector table loops, which calamine would follow
+    // until the memory is full.
+    let mut file = cfb::CompoundFile::open(Cursor::new(data)).map_err(|e| Error::Unsupported(format!(".xls: {e}")))?;
+    let mut stream = Vec::new();
+    for name in ["/Workbook", "/Book"] {
+        if let Ok(s) = file.open_stream(name) {
+            // As much as there is: what cannot be read is the reader's to report.
+            let _ = s.take(data.len() as u64).read_to_end(&mut stream);
+            break;
+        }
+    }
+    // Sheets are read from where their BOUNDSHEET record says, which in a damaged
+    // file can be anywhere in the stream.
+    let sheets = records(&stream).filter(|&(kind, _)| kind == 0x0085).filter_map(|(_, r)| r.first_chunk::<4>());
+    Ok(sheets.map(|at| u32::from_le_bytes(*at) as usize).all(|at| {
+        records(stream.get(at..).unwrap_or_default()).all(|(kind, r)| {
+            let short = |at: usize| u32::from(u16::from_le_bytes([r[at], r[at + 1]]));
+            let long = |at: usize| short(at) | short(at + 2) << 16;
+            match (kind, r.len()) {
+                (0x0200, 10) => short(0) <= short(2) && short(6) <= MAX_COLUMNS,
+                (0x0200, 14 | 16) => long(0) <= long(4) && long(4) <= MAX_ROWS && short(10) <= MAX_COLUMNS,
+                // Cells: FORMULA, MULRK, RSTRING, LABELSST, NUMBER, LABEL, BOOLERR and RK,
+                // each with its row and (first) column.
+                (0x0006 | 0x00BD | 0x00D6 | 0x00FD | 0x0203 | 0x0204 | 0x0205 | 0x027E, 4..) => short(2) < MAX_COLUMNS,
+                _ => true,
+            }
+        })
+    }))
+}
+
+/// The records of a BIFF stream, with their type, up to one that is cut.
+fn records(mut stream: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let (header, rest) = stream.split_first_chunk::<4>()?;
+        let (record, next) = rest.split_at_checked(u16::from_le_bytes([header[2], header[3]]) as usize)?;
+        stream = next;
+        Some((u16::from_le_bytes([header[0], header[1]]), record))
+    })
 }
 
 fn read(data: &[u8]) -> Result<String> {
@@ -120,6 +170,32 @@ mod tests {
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/legacy-office/xls-workbook.xls"));
     const XLSX: &[u8] =
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/legacy-office/xls-workbook.xlsx"));
+
+    #[test]
+    fn impossible_sheet_sizes_are_refused() {
+        let good: &[u8] = include_bytes!("../../tests/fixtures/legacy-office/xls-workbook.xls");
+        assert!(sheet_sizes_fit(good).unwrap());
+        let at = good.windows(4).position(|w| w == [0x00, 0x02, 14, 0]).expect("a DIMENSIONS record") + 4;
+        for (first, end, columns) in [(0u32, u32::MAX, 9u16), (5, 1, 9), (0, 9, u16::MAX)] {
+            let mut bad = good.to_vec();
+            bad[at..at + 4].copy_from_slice(&first.to_le_bytes());
+            bad[at + 4..at + 8].copy_from_slice(&end.to_le_bytes());
+            bad[at + 10..at + 12].copy_from_slice(&columns.to_le_bytes());
+            assert!(text(&bad).unwrap_err().to_string().contains("larger than"), "{first} {end} {columns}");
+        }
+    }
+
+    #[test]
+    fn looping_sector_chains_are_refused() {
+        let good: &[u8] = include_bytes!("../../tests/fixtures/legacy-office/xls-workbook.xls");
+        // The table is in the first sector the header names: the chain of the folder
+        // of streams is led back to its start.
+        let number = |at: usize| u32::from_le_bytes(good[at..at + 4].try_into().unwrap()) as usize;
+        let (table, folder) = ((number(0x4C) + 1) * 512, number(0x30));
+        let mut looped = good.to_vec();
+        looped[table + 4 * folder..][..4].copy_from_slice(&(folder as u32).to_le_bytes());
+        assert!(text(&looped).is_err());
+    }
 
     #[test]
     fn numbers() {

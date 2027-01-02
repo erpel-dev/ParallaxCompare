@@ -100,7 +100,7 @@ struct Cli {
     #[arg(long)]
     metadata: bool,
 
-    /// Exclude names or paths matching a glob (repeatable); replaces the default .git/.svn/.hg
+    /// Exclude names or paths matching a glob (repeatable), e.g. build/ or /build for the one at the top; replaces the default .git/.svn/.hg
     #[arg(long, short = 'x', value_name = "GLOB")]
     exclude: Vec<String>,
 
@@ -665,8 +665,12 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
     let name = left.root.rsplit('/').next().unwrap_or_default();
     let (views, names) = convert::shared_views([left, right], "", name, [&left_data, &right_data], companions);
     let mut view = if cli.raw { View::Text } else { views.first().copied().unwrap_or(View::Hex) };
-    if view == View::Image {
-        let d = convert::image_diff(name, Some(&left_data), Some(&right_data))?;
+    let image = (view == View::Image).then(|| convert::image_diff(name, Some(&left_data), Some(&right_data)));
+    if let Some(Err(e)) = &image {
+        eprintln!("parallax: {e}; comparing the bytes");
+        view = View::Hex;
+    }
+    if let Some(Ok(d)) = image {
         let same = d.note.is_none() && d.different_pixels == 0;
         if same && metadata_differs(&mut out)? {
             return Ok(false);
@@ -685,7 +689,8 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
         }
         return Ok(same);
     }
-    if view == View::Hex || (view == View::Text && (text::is_binary(&left_data) || text::is_binary(&right_data))) {
+    let binary = text::is_binary(&left_data) || text::is_binary(&right_data);
+    let binary_differs = |out: &mut std::io::StdoutLock| -> Result<bool> {
         if cli.json {
             let value = serde_json::json!({
                 "identical": false,
@@ -693,11 +698,14 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
                 "leftSize": left_data.len(),
                 "rightSize": right_data.len(),
             });
-            json(&mut out, value)?;
+            json(out, value)?;
         } else {
             writeln!(out, "Binary files differ ({} vs {} bytes)", left_data.len(), right_data.len())?;
         }
-        return Ok(false);
+        Ok(false)
+    };
+    if view == View::Hex || (view == View::Text && binary) {
+        return binary_differs(&mut out);
     }
     let (a, b) = if view == View::Text {
         (text::decode(&left_data), text::decode(&right_data))
@@ -719,6 +727,18 @@ fn compare_files(cli: &Cli, left: &Source, right: &Source, paint: &Paint) -> Res
                 eprintln!("parallax: {e:#}; comparing by address");
                 view = View::Firmware;
                 both(view)?
+            }
+            // As in the apps: a file its view cannot read (minified JSON with a trailing
+            // comma, a cut document) is compared as it is. Not with files given for
+            // the view, which ask for it.
+            Err(e) if companions.iter().all(Option::is_none) => {
+                if binary {
+                    eprintln!("parallax: {e:#}; comparing the bytes");
+                    return binary_differs(&mut out);
+                }
+                eprintln!("parallax: {e:#}; comparing the text");
+                view = View::Text;
+                (text::decode(&left_data), text::decode(&right_data))
             }
             texts => texts?,
         }
@@ -788,10 +808,10 @@ fn print_hunks(
 ) -> Result<()> {
     // Merge sections whose context overlaps, like `diff -u`.
     let rows = &diff.rows;
-    let ctx = context as u32;
+    let ctx = u32::try_from(context).unwrap_or(u32::MAX);
     let mut groups: Vec<(u32, u32)> = Vec::new();
     for s in &diff.sections {
-        let (start, end) = (s.start.saturating_sub(ctx), (s.end + ctx).min(rows.len() as u32));
+        let (start, end) = (s.start.saturating_sub(ctx), s.end.saturating_add(ctx).min(rows.len() as u32));
         match groups.last_mut() {
             Some(last) if start <= last.1 => last.1 = end,
             _ => groups.push((start, end)),

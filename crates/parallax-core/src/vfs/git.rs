@@ -204,7 +204,12 @@ pub struct ResolvedRev {
 impl GitRepo {
     /// Opens the repository containing `path` (discovering upwards).
     pub fn discover(path: impl AsRef<Path>) -> Result<Self> {
-        let shared = gix::ThreadSafeRepository::discover(path.as_ref()).map_err(Error::git)?;
+        let path = path.as_ref();
+        // For a bare repository reached through `..`, the discovery takes the parent
+        // folder for the repository; the resolved path has no such part.
+        let has_parent = path.components().any(|c| c == std::path::Component::ParentDir);
+        let resolved = has_parent.then(|| std::fs::canonicalize(path).ok()).flatten();
+        let shared = gix::ThreadSafeRepository::discover(resolved.as_deref().unwrap_or(path)).map_err(Error::git)?;
         Ok(GitRepo { id: NEXT_REPO_ID.fetch_add(1, Ordering::Relaxed), shared, alive: Arc::new(()) })
     }
 
@@ -476,10 +481,8 @@ impl Vfs for GitTreeFs {
                 let Ok(name) = entry.filename().to_str().map(str::to_owned) else {
                     return Err(unusable_name(&entry.filename().to_str_lossy()));
                 };
-                // A hand-crafted tree can name an entry `..` or `a/b`; Git itself
-                // refuses to check those out, and they must not become path parts here.
-                if crate::vfs::check_rel(&name).is_err() || name.contains(['/', '\\']) {
-                    continue;
+                if !is_plain_name(&name) {
+                    return Err(unsafe_name(&name));
                 }
                 out.push(to_entry(repo, name, entry.mode().kind(), entry.object_id())?);
             }
@@ -528,7 +531,7 @@ pub struct GitIndexFs {
     repo: GitRepo,
     /// Per folder: name, kind and object id of each entry.
     dirs: HashMap<String, Vec<(String, GitEntryKind, ObjectId)>>,
-    /// Folders holding a name that is not valid UTF-8, with that name (lossy).
+    /// Folders that are not compared because of a name in them, with the reason.
     unusable: HashMap<String, String>,
     label: String,
 }
@@ -574,14 +577,19 @@ impl GitIndexFs {
                     }
                 }
             }
-            let valid = parts.join("/");
-            if crate::vfs::check_rel(&valid).is_err() {
-                continue;
-            }
+            // Nor one with a part that cannot be a file's name.
+            let bad = match parts.iter().position(|part| !is_plain_name(part)) {
+                Some(at) => {
+                    let name = parts[at].to_string();
+                    parts.truncate(at);
+                    Some(unsafe_name(&name))
+                }
+                None => bad.map(|name| unusable_name(&name)),
+            };
             let name = match bad {
-                Some(name) => {
+                Some(error) => {
                     parts.push("");
-                    Some(name)
+                    Some(error.to_string())
                 }
                 None => None,
             };
@@ -644,7 +652,7 @@ impl Vfs for GitIndexFs {
         crate::vfs::check_rel(dir)?;
         let list = self.dirs.get(dir).ok_or_else(|| Error::NotFound(dir.to_string()))?;
         if let Some(name) = self.unusable.get(dir) {
-            return Err(unusable_name(name));
+            return Err(Error::Unsupported(name.clone()));
         }
         self.repo.with(|repo| list.iter().map(|(name, kind, id)| self.entry(repo, name, *kind, *id)).collect())
     }
@@ -674,6 +682,24 @@ impl Vfs for GitIndexFs {
 /// changed file would hide behind an unchanged one.
 fn unusable_name(name: &str) -> Error {
     Error::Unsupported(format!("holds a name that is not valid UTF-8 ({name}), so this folder is not compared"))
+}
+
+/// Whether an entry's name can be one part of a path. A hand-crafted tree can name
+/// an entry `..` or `a/b`; Git itself refuses to check those out, and they must not
+/// become path parts here. A `\` is an ordinary character of a name, except on
+/// Windows, where it separates folders and Git refuses it as well.
+fn is_plain_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains('/')
+        && !(cfg!(windows) && (name.contains('\\') || crate::vfs::check_rel(name).is_err()))
+}
+
+/// Why a folder holding such a name is not compared: left out, a changed file
+/// would go unseen.
+fn unsafe_name(name: &str) -> Error {
+    Error::Unsupported(format!(
+        "holds a name that cannot be a file's name here ({name}), so this folder is not compared"
+    ))
 }
 
 /// The Git blob id a file with this content would get, for comparing local files

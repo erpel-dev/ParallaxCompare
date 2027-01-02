@@ -1279,6 +1279,8 @@ pub struct ImageView {
     different_pixels: u64,
     total_pixels: u64,
     bounds: Option<[u32; 4]>,
+    /// What differs besides the pixels shown, such as later frames.
+    note: Option<String>,
 }
 
 /// Compact row-kind ranges let the GUI filter before fetching highlighted text.
@@ -1465,6 +1467,7 @@ pub async fn open_file_diff(
                 different_pixels: d.different_pixels,
                 total_pixels: d.total_pixels,
                 bounds: d.bounds,
+                note: d.note.clone(),
             }
         });
 

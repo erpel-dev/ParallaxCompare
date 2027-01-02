@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use image::{ImageFormat, RgbaImage};
+use image::{AnimationDecoder, DynamicImage, ImageFormat, RgbaImage};
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -129,7 +129,138 @@ fn encode_png(img: &RgbaImage) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
-fn load(data: &[u8]) -> Result<(ImageSide, RgbaImage)> {
+/// The image as decoded, when its channels have more than 8 bits.
+fn deep(img: DynamicImage) -> Option<DynamicImage> {
+    (img.color().bytes_per_pixel() > img.color().channel_count()).then_some(img)
+}
+
+/// Per pixel, whether it differs in all bits the images have; `None` when both
+/// have 8 bits per channel, which the 8-bit comparison covers.
+fn deep_differences(a: (&RgbaImage, Option<DynamicImage>), b: (&RgbaImage, Option<DynamicImage>)) -> Option<Vec<bool>> {
+    if a.1.is_none() && b.1.is_none() {
+        return None;
+    }
+    let whole = |(eight, deep): (&RgbaImage, Option<DynamicImage>)| {
+        deep.unwrap_or_else(|| DynamicImage::ImageRgba8(eight.clone()))
+    };
+    let (a, b) = (whole(a), whole(b));
+    let float = |img: &DynamicImage| matches!(img, DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_));
+    Some(if float(&a) || float(&b) {
+        let bits = |p: &image::Rgba<f32>| p.0.map(f32::to_bits);
+        a.to_rgba32f().pixels().zip(b.to_rgba32f().pixels()).map(|(p, q)| bits(p) != bits(q)).collect()
+    } else {
+        a.to_rgba16().pixels().zip(b.to_rgba16().pixels()).map(|(p, q)| p != q).collect()
+    })
+}
+
+/// What differs in images beyond the first of a file: the frames of an animation,
+/// the pages of a TIFF, the sizes of an icon. What cannot be decoded counts as
+/// different, as nothing shows that it is the same.
+fn later_images_differ(left: &[u8], right: &[u8]) -> Option<&'static str> {
+    let (lf, rf) = (image::guess_format(left).ok()?, image::guess_format(right).ok()?);
+    if lf == ImageFormat::Ico && rf == ImageFormat::Ico {
+        let (l, r) = (icon_images(left), icon_images(right));
+        return ((l.len() > 1 || r.len() > 1) && l != r)
+            .then_some("The icons hold several sizes, and not all of them are stored alike");
+    }
+    if lf == ImageFormat::Tiff || rf == ImageFormat::Tiff {
+        return (!same_pages(left, right, [lf, rf]).unwrap_or(false))
+            .then_some("The first pages are equal, but later pages differ");
+    }
+    (!same_frames(frames(left, lf), frames(right, rf)))
+        .then_some("The first frames are equal, but later frames or their timing differ")
+}
+
+/// The images of an icon file, each with its entry in the directory less its offset.
+fn icon_images(data: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let count = data.get(4..6).map_or(0, |n| u16::from_le_bytes([n[0], n[1]]) as usize);
+    let mut images: Vec<_> = data
+        .get(6..)
+        .unwrap_or_default()
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .take(count)
+        .map(|entry| {
+            let number =
+                |at: usize| u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]) as usize;
+            let (size, offset) = (number(8), number(12));
+            (&entry[..8], data.get(offset..offset.saturating_add(size)).unwrap_or_default())
+        })
+        .collect();
+    images.sort_unstable();
+    images
+}
+
+/// The frames of an animated image; `None` for a still one.
+fn frames(data: &[u8], format: ImageFormat) -> Option<image::Frames<'_>> {
+    let data = Cursor::new(data);
+    match format {
+        ImageFormat::Gif => Some(image::codecs::gif::GifDecoder::new(data).ok()?.into_frames()),
+        ImageFormat::WebP => {
+            let decoder = image::codecs::webp::WebPDecoder::new(data).ok()?;
+            decoder.has_animation().then(|| decoder.into_frames())
+        }
+        ImageFormat::Png => {
+            let decoder = image::codecs::png::PngDecoder::new(data).ok()?;
+            decoder.is_apng().ok()?.then(|| decoder.apng().ok()).flatten().map(AnimationDecoder::into_frames)
+        }
+        _ => None,
+    }
+}
+
+fn same_frames(left: Option<image::Frames<'_>>, right: Option<image::Frames<'_>>) -> bool {
+    let (mut left, mut right) = match (left, right) {
+        (None, None) => return true,
+        (Some(l), Some(r)) => (l, r),
+        // An animation of one frame is a still image.
+        (Some(one), None) | (None, Some(one)) => return one.take(2).count() < 2,
+    };
+    let (mut count, mut same_timing) = (0, true);
+    loop {
+        match (left.next(), right.next()) {
+            // How long a frame is shown means nothing when it is the only one.
+            (None, None) => return same_timing || count < 2,
+            (Some(Ok(l)), Some(Ok(r))) => {
+                count += 1;
+                same_timing &= l.delay() == r.delay();
+                if l.buffer() != r.buffer() || (l.left(), l.top()) != (r.left(), r.top()) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether the pages of two files are the same, where one that is no TIFF has one.
+fn same_pages(left: &[u8], right: &[u8], formats: [ImageFormat; 2]) -> Option<bool> {
+    let open = |data, format| match format {
+        ImageFormat::Tiff => tiff::decoder::Decoder::new(Cursor::new(data)).ok().map(Some),
+        _ => Some(None),
+    };
+    match (open(left, formats[0])?, open(right, formats[1])?) {
+        (Some(mut l), Some(mut r)) => loop {
+            match (l.more_images(), r.more_images()) {
+                (false, false) => return Some(true),
+                (true, true) => {}
+                _ => return Some(false),
+            }
+            l.next_image().ok()?;
+            r.next_image().ok()?;
+            if l.dimensions().ok()? != r.dimensions().ok()?
+                || l.colortype().ok()? != r.colortype().ok()?
+                || l.read_image().ok()?.as_buffer(0).as_bytes() != r.read_image().ok()?.as_buffer(0).as_bytes()
+            {
+                return Some(false);
+            }
+        },
+        (Some(one), None) | (None, Some(one)) => Some(!one.more_images()),
+        (None, None) => Some(true),
+    }
+}
+
+fn load(data: &[u8]) -> Result<(ImageSide, RgbaImage, Option<DynamicImage>)> {
     let format = image::guess_format(data).map_err(|e| Error::Unsupported(format!("image: {e}")))?;
     let img =
         image::load_from_memory_with_format(data, format).map_err(|e| Error::Unsupported(format!("image: {e}")))?;
@@ -139,7 +270,7 @@ fn load(data: &[u8]) -> Result<(ImageSide, RgbaImage)> {
         None => ("image/png".to_string(), encode_png(&rgba)?),
     };
     let side = ImageSide { mime, bytes, width: rgba.width(), height: rgba.height(), format: format!("{format:?}") };
-    Ok((side, rgba))
+    Ok((side, rgba, deep(img)))
 }
 
 fn svg_side(data: &[u8]) -> ImageSide {
@@ -155,10 +286,11 @@ pub fn image_diff(name: &str, left: Option<&[u8]>, right: Option<&[u8]>) -> Resu
             ..Default::default()
         });
     }
-    let left = left.map(load).transpose()?;
-    let right = right.map(load).transpose()?;
+    let later = left.zip(right);
+    let mut left = left.map(load).transpose()?;
+    let mut right = right.map(load).transpose()?;
     let mut diff = ImageDiff::default();
-    if let (Some((_, a)), Some((_, b))) = (&left, &right) {
+    if let (Some((_, a, deep_a)), Some((_, b, deep_b))) = (&mut left, &mut right) {
         if a.dimensions() != b.dimensions() {
             diff.note = Some(format!("Sizes differ: {}×{} vs {}×{}", a.width(), a.height(), b.width(), b.height()));
         } else if (a.width() as u64 * a.height() as u64) > MAX_MASK_PIXELS {
@@ -166,6 +298,7 @@ pub fn image_diff(name: &str, left: Option<&[u8]>, right: Option<&[u8]>) -> Resu
         } else {
             let (w, h) = a.dimensions();
             diff.total_pixels = w as u64 * h as u64;
+            let deep = deep_differences((a, deep_a.take()), (b, deep_b.take()));
             // Rows are compared in parallel; each yields its mask row and differing span.
             let rows: Vec<RowDiff> = (0..h)
                 .into_par_iter()
@@ -176,7 +309,8 @@ pub fn image_diff(name: &str, left: Option<&[u8]>, right: Option<&[u8]>) -> Resu
                     let mut mask = vec![0u8; w as usize * 4];
                     let (mut count, mut span) = (0u64, None::<(u32, u32)>);
                     for x in 0..w as usize {
-                        if ra[x * 4..x * 4 + 4] != rb[x * 4..x * 4 + 4] {
+                        let in_depth = deep.as_ref().is_some_and(|d| d[y as usize * w as usize + x]);
+                        if in_depth || ra[x * 4..x * 4 + 4] != rb[x * 4..x * 4 + 4] {
                             mask[x * 4..x * 4 + 4].copy_from_slice(&[255, 0, 90, 255]);
                             count += 1;
                             let x = x as u32;
@@ -214,24 +348,94 @@ pub fn image_diff(name: &str, left: Option<&[u8]>, right: Option<&[u8]>) -> Resu
                 (diff.area, diff.outline) = (Some(area), Some(outline));
                 let img = RgbaImage::from_raw(w, h, mask).expect("mask has the image size");
                 diff.mask = Some(encode_png(&img)?);
+            } else {
+                diff.note = later.and_then(|(l, r)| later_images_differ(l, r)).map(str::to_string);
             }
         }
     }
-    diff.left = left.map(|(s, _)| s);
-    diff.right = right.map(|(s, _)| s);
+    diff.left = left.map(|(s, ..)| s);
+    diff.right = right.map(|(s, ..)| s);
     Ok(diff)
 }
 
-/// Whether two encoded images have identical pixels.
+/// Whether two encoded images have identical pixels, in every frame or page.
 pub fn pixels_equal(left: &[u8], right: &[u8]) -> Option<bool> {
-    let a = image::load_from_memory(left).ok()?.to_rgba8();
-    let b = image::load_from_memory(right).ok()?.to_rgba8();
-    Some(a.dimensions() == b.dimensions() && a.as_raw() == b.as_raw())
+    let (a, b) = (image::load_from_memory(left).ok()?, image::load_from_memory(right).ok()?);
+    let (a8, b8) = (a.to_rgba8(), b.to_rgba8());
+    if a8.dimensions() != b8.dimensions() || a8.as_raw() != b8.as_raw() {
+        return Some(false);
+    }
+    let deep = deep_differences((&a8, deep(a)), (&b8, deep(b)));
+    Some(!deep.is_some_and(|d| d.contains(&true)) && later_images_differ(left, right).is_none())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gif(frames: &[([u8; 4], u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+        for &(color, ms) in frames {
+            let img = RgbaImage::from_pixel(4, 4, image::Rgba(color));
+            let delay = image::Delay::from_numer_denom_ms(ms, 1);
+            encoder.encode_frame(image::Frame::from_parts(img, 0, 0, delay)).unwrap();
+        }
+        drop(encoder);
+        out
+    }
+
+    fn note(a: &[u8], b: &[u8]) -> Option<String> {
+        let diff = image_diff("a", Some(a), Some(b)).unwrap();
+        assert_eq!(pixels_equal(a, b).unwrap(), diff.note.is_none() && diff.different_pixels == 0);
+        diff.note
+    }
+
+    #[test]
+    fn later_frames_count() {
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let two = gif(&[(RED, 50), (BLUE, 50)]);
+        assert_eq!(note(&two, &two), None);
+        assert!(note(&two, &gif(&[(RED, 50), (RED, 50)])).is_some(), "another second frame");
+        assert!(note(&two, &gif(&[(RED, 50)])).is_some(), "one frame less");
+        assert!(note(&two, &gif(&[(RED, 50), (BLUE, 90)])).is_some(), "another speed");
+        assert_eq!(note(&gif(&[(RED, 50)]), &gif(&[(RED, 90)])), None, "a still image has no speed");
+        let still = encode_png(&RgbaImage::from_pixel(4, 4, image::Rgba(RED))).unwrap();
+        assert_eq!(note(&gif(&[(RED, 50)]), &still), None, "a still GIF and a PNG");
+        assert!(note(&two, &still).is_some(), "an animation and a PNG");
+    }
+
+    #[test]
+    fn later_pages_count() {
+        let tiff = |pages: &[u8]| {
+            let mut out = Cursor::new(Vec::new());
+            let mut encoder = tiff::encoder::TiffEncoder::new(&mut out).unwrap();
+            for &grey in pages {
+                encoder.write_image::<tiff::encoder::colortype::Gray8>(4, 4, &[grey; 16]).unwrap();
+            }
+            out.into_inner()
+        };
+        assert_eq!(note(&tiff(&[1, 2]), &tiff(&[1, 2])), None);
+        assert!(note(&tiff(&[1, 2]), &tiff(&[1, 3])).is_some());
+        assert!(note(&tiff(&[1, 2]), &tiff(&[1])).is_some());
+    }
+
+    #[test]
+    fn all_bits_of_a_channel_count() {
+        let png = |grey: u16| {
+            let img = image::ImageBuffer::from_pixel(4, 4, image::Luma([grey]));
+            let mut out = Cursor::new(Vec::new());
+            DynamicImage::ImageLuma16(img).write_to(&mut out, ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let diff = image_diff("a.png", Some(&png(1000)), Some(&png(1001))).unwrap();
+        assert_eq!((diff.different_pixels, diff.note), (16, None));
+        assert_eq!(pixels_equal(&png(1000), &png(1001)), Some(false));
+        // The same grey with 8 and with 16 bits.
+        let eight = encode_png(&RgbaImage::from_pixel(4, 4, image::Rgba([7, 7, 7, 255]))).unwrap();
+        assert_eq!(pixels_equal(&png(7 * 257), &eight), Some(true));
+    }
 
     #[test]
     fn outline_marks_the_differing_area_only() {

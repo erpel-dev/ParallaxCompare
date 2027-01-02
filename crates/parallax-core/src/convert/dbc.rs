@@ -601,10 +601,10 @@ impl Dbc {
         if let Ok(id) = w(1).parse::<u32>()
             && stmt.get(2).is_some_and(|t| t.kind == Tk::Word && t.text.parse::<f64>().is_err())
         {
-            let pairs = value_pairs(&stmt[3..]);
+            let pairs = value_pairs(stmt.get(3..).unwrap_or_default());
             return self.signal_mut(&id.to_string(), w(2)).map(|s| s.values = pairs).is_some();
         }
-        let pairs = value_pairs(&stmt[2..]);
+        let pairs = value_pairs(stmt.get(2..).unwrap_or_default());
         self.env_vars.get_mut(w(1)).map(|e| e.values = pairs).is_some()
     }
 
@@ -830,10 +830,11 @@ fn parse_signal(stmt: &[Tok]) -> Option<Signal> {
     s.length = t(3).to_string();
     // `@1+` may also come as the word `1` and the punctuation `+`, or as `1+` when followed by a digit.
     s.little_endian = t(5).starts_with('1');
-    let sign = if t(5).len() > 1 { &t(5)[1..] } else { t(6) };
+    let sign = if t(5).len() > 1 { t(5).get(1..).unwrap_or_default() } else { t(6) };
     s.signed = sign == "-";
     i += if t(5).len() > 1 { 6 } else { 7 };
-    let rest = &stmt[i..];
+    // Empty when the file ends within the signal.
+    let rest = stmt.get(i..).unwrap_or_default();
     let nums: Vec<&str> =
         rest.iter().take_while(|t| t.kind != Tk::Str).filter(|t| t.kind == Tk::Word).map(|t| t.text).collect();
     let n = |k: usize| nums.get(k).map(|v| num(v)).unwrap_or_default();
@@ -865,6 +866,16 @@ mod tests {
     const V1: &str = fixture!("powertrain-v1.dbc");
     const V1_REORDERED: &str = fixture!("powertrain-v1-reordered.dbc");
     const V2: &str = fixture!("powertrain-v2.dbc");
+
+    /// A file cut anywhere, as an interrupted copy leaves it, is read as far as it goes.
+    #[test]
+    fn cut_files_do_not_panic() {
+        for end in (0..V1.len()).filter(|&end| V1.is_char_boundary(end)) {
+            let _ = super::super::content_equal("a.dbc", V1.as_bytes(), &V1.as_bytes()[..end]);
+            let _ = super::super::render(super::super::View::CanDatabase, "a.dbc", &V1.as_bytes()[..end]);
+        }
+        let _ = super::super::content_equal("a.dbc", b"BU_: A\nVAL_", b"BU_: A\nVAL_ 1 S");
+    }
 
     fn lines_only_in<'t>(a: &'t str, b: &str) -> Vec<&'t str> {
         a.lines().filter(|l| !b.lines().any(|m| m == *l)).collect()

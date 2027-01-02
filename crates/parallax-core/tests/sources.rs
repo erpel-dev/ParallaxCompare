@@ -2434,3 +2434,140 @@ fn incremental_refresh_agrees_with_a_fresh_comparison() {
         assert_eq!(tree::find(&root, "keep").unwrap().status, Status::Same, "{includes:?}");
     }
 }
+
+/// A damaged file is a file that differs, and the other files are still compared.
+#[test]
+fn a_damaged_file_does_not_end_the_comparison() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write(a.path(), &[("a.dbc", "BU_: A\n"), ("main.c", "1")]);
+    write(b.path(), &[("a.dbc", "BU_: A\nVAL_"), ("main.c", "2")]);
+    let list = statuses(&a.path().display().to_string(), &b.path().display().to_string(), &CompareOptions::default());
+    assert_eq!(status_of(&list, "a.dbc"), Status::Different);
+    assert_eq!(status_of(&list, "main.c"), Status::Different);
+}
+
+/// A `\` is an ordinary character in a name in Git: left out, a change would go unseen.
+#[test]
+#[cfg(unix)]
+fn git_names_with_a_backslash_are_compared() {
+    let dir = make_repo();
+    let repo = dir.path();
+    write(repo, &[("sub/a\\b.sh", "old"), ("sub/\\lead", "old"), ("sub/same.txt", "s")]);
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "names"]);
+    write(repo, &[("sub/a\\b.sh", "new")]);
+    git(repo, &["add", "-A"]);
+    let at = |rev: &str| format!("{}@{rev}", repo.display());
+    let opts = CompareOptions::default();
+    let staged = statuses(&at("HEAD"), &at(parallax_core::versions::STAGED), &opts);
+    assert_eq!(status_of(&staged, "sub/a\\b.sh"), Status::Different);
+    git(repo, &["commit", "-qm", "change"]);
+    let list = statuses(&at("HEAD~1"), &at("HEAD"), &opts);
+    assert_eq!(status_of(&list, "sub/a\\b.sh"), Status::Different);
+    assert_eq!(status_of(&list, "sub/\\lead"), Status::Same);
+    assert_eq!(status_of(&list, "sub/same.txt"), Status::Same);
+    let clean = statuses(&at("HEAD"), &repo.display().to_string(), &opts);
+    assert_eq!(status_of(&clean, "sub/a\\b.sh"), Status::Same);
+}
+
+/// A bare repository reached through `..`, as `../repo.git@v1` from a folder next to it.
+#[test]
+fn bare_repositories_open_through_a_parent_folder() {
+    let dir = make_repo();
+    let out = tempfile::tempdir().unwrap();
+    let bare = out.path().join("bare.git");
+    git(dir.path(), &["clone", "-q", "--bare", ".", &bare.display().to_string()]);
+    fs::create_dir(out.path().join("next")).unwrap();
+    let spec = format!("{}@HEAD", out.path().join("next/../bare.git").display());
+    SourceSpec::parse(&spec).open(SourceOptions::default()).expect("opens");
+}
+
+/// What lies deeper than the system lets a path reach is an error, not left out.
+#[test]
+#[cfg(target_os = "linux")]
+fn entries_with_paths_too_long_are_errors() {
+    use cap_std::{ambient_authority, fs::Dir};
+    let dir = tempfile::tempdir().unwrap();
+    for side in ["l", "r"] {
+        fs::create_dir(dir.path().join(side)).unwrap();
+        let mut at = Dir::open_ambient_dir(dir.path().join(side), ambient_authority()).unwrap();
+        for _ in 0..45 {
+            let name = "d".repeat(100);
+            at.create_dir(&name).unwrap();
+            at = at.open_dir(&name).unwrap();
+        }
+        at.write("f", side).unwrap();
+    }
+    let path = |side: &str| SourceSpec::parse(&dir.path().join(side).display().to_string());
+    let (l, r) = open_pair(&path("l"), &path("r"), SourceOptions::default(), false).unwrap();
+    let result = compare::compare(&l, &r, &CompareOptions::default(), &Control::default()).unwrap();
+    assert!(result.summary.errors > 0, "{:?}", result.summary);
+    // `remove_dir_all` of the test folder needs no long paths.
+}
+
+/// Entries that are not compared are listed, and reading them fails: left out,
+/// archives that differ in them would look the same.
+#[test]
+fn archive_entries_that_cannot_be_compared_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let tar = |name: &str, evil: &str| {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut add = |path: &str, kind: tar::EntryType, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.as_gnu_mut().unwrap().name[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_entry_type(kind);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+        };
+        add("ok", tar::EntryType::Regular, b"1");
+        add("../up", tar::EntryType::Regular, evil.as_bytes());
+        add("dev/null", tar::EntryType::Char, b"");
+        let path = dir.path().join(name);
+        fs::write(&path, builder.into_inner().unwrap()).unwrap();
+        path.display().to_string()
+    };
+    let list = statuses(&tar("a.tar", "1"), &tar("b.tar", "2"), &CompareOptions::default());
+    assert_eq!(status_of(&list, "ok"), Status::Same);
+    assert_eq!(status_of(&list, "(..)/up"), Status::Error);
+    assert_eq!(status_of(&list, "dev/null"), Status::Error);
+    let zip = dir.path().join("a.zip");
+    fs::write(&zip, zip_bytes(&[("ok", "1"), ("../up", "1")])).unwrap();
+    let source = SourceSpec::parse(&zip.display().to_string()).open(SourceOptions::default()).unwrap();
+    assert!(source.vfs.read(&source.path("(..)/up")).is_err());
+}
+
+/// Rewriting a tar keeps the extended attributes of the entries that stay.
+#[test]
+fn tar_rewrite_keeps_extended_attributes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.tar");
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.append_pax_extensions([("SCHILY.xattr.user.k", &b"v\x00w"[..])]).unwrap();
+    for name in ["keep".to_string(), "n".repeat(150), "gone".into()] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o640);
+        builder.append_data(&mut header, &name, &b"1"[..]).unwrap();
+    }
+    fs::write(&path, builder.into_inner().unwrap()).unwrap();
+    let source = SourceSpec::parse(&path.display().to_string()).open(SourceOptions::default()).unwrap();
+    delete(&source, "gone").unwrap();
+    let mut archive = tar::Archive::new(fs::File::open(&path).unwrap());
+    let mut seen = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let attributes: Vec<(String, Vec<u8>)> = entry
+            .pax_extensions()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .map(|r| r.unwrap())
+            .map(|r| (r.key().unwrap().to_string(), r.value_bytes().to_vec()))
+            .collect();
+        seen.push((entry.path().unwrap().display().to_string(), attributes));
+    }
+    let kept = vec![("SCHILY.xattr.user.k".to_string(), b"v\x00w".to_vec())];
+    assert_eq!(seen, [("keep".to_string(), kept), ("n".repeat(150), Vec::new())]);
+}

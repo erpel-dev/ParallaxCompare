@@ -28,7 +28,8 @@ test('large failure totals are independent of the bounded clipboard list', () =>
   assert.equal(list.total, 25000);
   assert.equal(list.copied, 20000);
   assert.equal(list.truncated, true);
-  assert.match(list.text, /List truncated: 20,000 of 25,000/);
+  // The digits are grouped as the system's language does.
+  assert.ok(list.text.includes(`List truncated: ${(20000).toLocaleString()} of ${(25000).toLocaleString()}`), list.text.slice(-200));
 });
 
 test('structured archive reasons keep their fields and explain common decoder errors', () => {

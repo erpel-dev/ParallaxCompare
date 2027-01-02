@@ -1,8 +1,8 @@
 # Exploratory testing of 0.0.24, 2 January 2027
 
-About 26 minutes with the v0.0.24 Linux release binary (commit `638b5fa`): random and damaged input, checked against other programs (`git`, `patch`, `diff`, Python and JavaScript parsers). Nothing is fixed here.
+About 26 minutes with the v0.0.24 Linux release binary (commit `638b5fa`): random and damaged input, checked against other programs (`git`, `patch`, `diff`, Python and JavaScript parsers). The findings describe that version; [what was changed](#fixed) is at the end.
 
-[repro.sh](repro.sh) shows the findings with the same numbers, except 15: `bash repro.sh path/to/parallax`.
+[repro.sh](repro.sh) shows the findings with the same numbers, except 15 and 17: `bash repro.sh path/to/parallax`. With a build that has the fixes, it shows the new results.
 
 ## Wrong results and crashes
 
@@ -11,6 +11,8 @@ About 26 minutes with the v0.0.24 Linux release binary (commit `638b5fa`): rando
 3. **Different JSON numbers are "same data" in a folder comparison.** Integers beyond 64 bits and decimals beyond double precision are compared after rounding (`convert/mod.rs`, line 1138), although the comment there says that numbers keep their spelling. Comparing the two files directly shows the difference.
 4. **Paths over about 4,096 bytes are dropped without an error.** Two trees that differ only there give "0 files compared" and exit 0.
 5. **Some image differences are not seen.** Later frames of GIF, WebP and APNG, later pages of TIFF and the low byte of 16-bit pixels are not compared: the files are ≈ similar, and a direct comparison says "identical pixels".
+
+17. **Some damaged `.xls` files end the process.** Found while checking the fixes, and in 0.0.24 too. calamine allocates a sheet by its declared size or the positions of its cells without checking them (137 GB for one changed byte), and follows a sector table that loops until the memory is full. A failed allocation cannot be caught. Not in the script.
 
 ## To decide
 
@@ -29,14 +31,38 @@ About 26 minutes with the v0.0.24 Linux release binary (commit `638b5fa`): rando
 15. **Three front-end tests fail on a German system**: one unit test and two e2e tests expect `20,000` or `30,000`, and `toLocaleString()` gives `20.000`. They pass with `LC_ALL=en_US.UTF-8`.
 16. **`-U 4294967296` shows no context**, as the number is cut to 32 bits. Separately, rewriting a tar drops the extended attributes of entries that did not change (not in the script).
 
-## What held up
+## What held up in 0.0.24
 
 - Line merges gave the same output as `git merge-file` in about 34,000 random cases, with both conflict styles that show the base.
 - About 14,900 random sequences of copies and deletions in zip, tar and tar.gz left the expected contents, permissions and times, read back with Python.
-- About 125,000 damaged files in folder comparisons caused no crash besides finding 1.
+- About 125,000 damaged files in folder comparisons caused no crash besides finding 1 (finding 17 needed more).
 - `.gitignore` rules agreed with Git apart from unusual patterns such as `{a,b}` and `a\/`.
 - Rust tests pass. Front-end tests pass with an English locale.
 - Random keys and clicks in the web view, against the e2e stand-in backend, caused no page errors.
+
+## Fixed
+
+All but 13, with tests:
+
+- **1** The DBC reader takes files cut anywhere. Any other reader that panics on a file now makes only that file different.
+- **2** Such names are listed and compared. Names that cannot be part of a path (`..`, and `\` on Windows) make their folder an error.
+- **3** Numbers are compared with every digit, also in the pretty-printed view, which rounded them too.
+- **4** An entry that cannot be looked at makes its folder an error (exit 2).
+- **5** All frames, pages and bits are compared; for icons, the stored sizes.
+- **6** The hash is part of a package: another one makes the file different, and the *Dependencies* view shows its start on the package's line.
+- **7** The CLI falls back to the text or bytes, with a note on stderr.
+- **8** The null device is an empty file with the other side's name.
+- **9** Such paths are resolved before the repository is opened.
+- **10** Indentation stops growing at 64 levels.
+- **11** `build/` and `./build` mean `build`; `/build` is the one at the top.
+- **12** These entries are listed, and an error.
+- **14** XML names are recognised without loading the syntax definitions.
+- **15** The tests no longer depend on the system's language.
+- **16** A large context shows the whole file, and a rewritten tar keeps the attributes.
+
+- **17** The container and the sizes are checked before calamine reads the file. About 385,000 damaged `.xls`, `.doc`, `.ppt` and `.dbc` files then caused no crash.
+
+**13 is open**: the decision is made inside the merge engine (weave), and the apps only offer its result. Use `--strategy line` where that matters.
 
 ## Not tested
 

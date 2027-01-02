@@ -615,3 +615,50 @@ fn arxml_projects_are_compared_as_one_model() {
         assert_eq!(compare("l", "split", &[option]).0, 2, "{option}");
     }
 }
+
+/// `git difftool` passes the null device for a file that one side does not have.
+#[test]
+fn the_null_device_is_an_empty_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let null = if cfg!(windows) { "nul" } else { "/dev/null" };
+    let (code, out) = parallax(&[null, file.to_str().unwrap()]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("@@ -0,0 +1,1 @@\n+x\n"), "{out}");
+    let (code, out) = parallax(&[file.to_str().unwrap(), null]);
+    assert!(code == 1 && out.contains("-x\n"), "{out}");
+    assert_eq!(parallax(&[null, null]).0, 0);
+}
+
+/// A file its view cannot read is compared as it is, as in the apps.
+#[test]
+fn unreadable_views_fall_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str, data: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, data).unwrap();
+        path.display().to_string()
+    };
+    // Minified, so that it is shown re-indented, but with a trailing comma.
+    let json = |n: u32| format!("{{\"n\":{n},\"x\":\"{}\",}}", "x".repeat(20_000));
+    let (a, b) = (path("a.json", json(1).as_bytes()), path("b.json", json(2).as_bytes()));
+    let (code, out) = parallax(&[&a, &b]);
+    assert!(code == 1 && out.contains("-{\"n\":1") && out.contains("+{\"n\":2"), "{code}");
+    assert_eq!(json_of(&parallax(&["--json", &a, &b]).1)["identical"], false);
+    let (a, b) = (path("a.png", b"\x89PNG\r\n\x1a\nxx"), path("b.png", b"\x89PNG\r\n\x1a\nyyy"));
+    let (code, out) = parallax(&[&a, &b]);
+    assert!(code == 1 && out.contains("Binary files differ (10 vs 11 bytes)"), "{code} {out}");
+}
+
+#[test]
+fn a_huge_context_shows_the_whole_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    std::fs::write(&a, "1\n2\n3\n").unwrap();
+    std::fs::write(&b, "1\nx\n3\n").unwrap();
+    for context in ["4294967295", "4294967296"] {
+        let (_, out) = parallax(&["-U", context, a.to_str().unwrap(), b.to_str().unwrap()]);
+        assert!(out.contains("@@ -1,3 +1,3 @@"), "{context}: {out}");
+    }
+}

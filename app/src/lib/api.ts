@@ -508,6 +508,8 @@ export interface ImageView {
   differentPixels: number;
   totalPixels: number;
   bounds: [number, number, number, number] | null;
+  /** What differs besides the pixels shown, such as later frames. */
+  note: string | null;
 }
 
 export interface RowRun { start: number; end: number; kind: RowKind }

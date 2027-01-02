@@ -1,13 +1,14 @@
 //! Lockfiles of package managers, as the list of packages they pin.
 //!
-//! A lockfile diff is mostly noise: hashes, resolved URLs, dependency lists of
-//! every package, and layout changes when the tool's version changes (npm's
-//! lockfile v1 → v3, pnpm 8 → 9). The "Dependencies" view reduces each file to
-//! one line per package and version, sorted and without duplicates, with the
-//! source only when it is not the ecosystem's default registry (a git checkout,
-//! a local path, another registry). So an update shows as `- chalk 4.1.1` /
-//! `+ chalk 4.1.2`, and a re-generated lockfile with the same versions shows no
-//! change at all.
+//! A lockfile diff is mostly noise: resolved URLs, dependency lists of every
+//! package, and layout changes when the tool's version changes (npm's lockfile
+//! v1 → v3, pnpm 8 → 9). The "Dependencies" view reduces each file to one line per
+//! package and version, sorted and without duplicates, with the source only when it
+//! is not the ecosystem's default registry (a git checkout, a local path, another
+//! registry), and the start of its hash. So an update shows as one changed line
+//! (`chalk 4.1.1  [sha512-…]` → `chalk 4.1.2  [sha512-…]`), a re-generated lockfile
+//! with the same packages shows no change at all, and a package that was replaced
+//! under the same version does.
 //!
 //! Files are recognised by their name: `package-lock.json`, `npm-shrinkwrap.json`
 //! (v1 nested `dependencies`, v2/v3 `packages`), `yarn.lock` (v1 and Berry),
@@ -59,16 +60,46 @@ pub fn format_of(name: &str) -> Option<Format> {
     })
 }
 
-/// A pinned package; `source` only when it is not the default registry.
+/// A pinned package; `source` only when it is not the default registry, `hash`
+/// when the lockfile has one (see [`fingerprint`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Package {
     name: String,
     version: String,
     source: Option<String>,
+    hash: Option<String>,
 }
 
 fn pkg(name: impl Into<String>, version: impl Into<String>, source: Option<String>) -> Package {
-    Package { name: name.into(), version: version.into(), source }
+    Package { name: name.into(), version: version.into(), source, hash: None }
+}
+
+impl Package {
+    fn hashed(self, hashes: impl IntoIterator<Item = String>) -> Package {
+        Package { hash: fingerprint(hashes), ..self }
+    }
+}
+
+/// The hashes that pin a package's contents, short enough to read: the start of a
+/// single one, or for several (one per file of a Python package) their number and
+/// a hash over all of them. What is kept of it is too long to find another package
+/// with the same.
+fn fingerprint(hashes: impl IntoIterator<Item = String>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    const SHOWN: usize = 28;
+    let hashes: std::collections::BTreeSet<String> = hashes.into_iter().filter(|h| !h.is_empty()).collect();
+    match hashes.len() {
+        0 => None,
+        1 => hashes.into_iter().next().map(|hash| match hash.char_indices().nth(SHOWN) {
+            Some((end, _)) => format!("{}…", &hash[..end]),
+            None => hash,
+        }),
+        n => {
+            let all = Sha256::digest(hashes.into_iter().collect::<Vec<_>>().join("\n"));
+            let short: String = all.iter().take(10).map(|b| format!("{b:02x}")).collect();
+            Some(format!("{n} hashes: {short}…"))
+        }
+    }
 }
 
 /// One line per package and version, sorted, with a header of counts.
@@ -104,12 +135,15 @@ pub fn dependencies(name: &str, data: &[u8]) -> Result<String> {
             out.push_str(s);
             out.push(')');
         }
+        if let Some(hash) = &p.hash {
+            let _ = write!(out, "  [{hash}]");
+        }
         out.push('\n');
     }
     Ok(out)
 }
 
-/// Whether two lockfiles pin the same packages and versions (and sources).
+/// Whether two lockfiles pin the same packages and versions, sources and hashes.
 /// `None` when either is not readable.
 pub fn same_packages(name: &str, left: &[u8], right: &[u8]) -> Option<bool> {
     let format = format_of(name)?;
@@ -156,6 +190,7 @@ struct NpmPackage {
     name: Option<String>,
     version: Option<String>,
     resolved: Option<String>,
+    integrity: Option<String>,
     #[serde(default)]
     link: bool,
 }
@@ -164,6 +199,7 @@ struct NpmPackage {
 struct NpmDependency {
     version: Option<String>,
     resolved: Option<String>,
+    integrity: Option<String>,
     dependencies: Option<BTreeMap<String, NpmDependency>>,
 }
 
@@ -196,12 +232,13 @@ fn npm(data: &[u8]) -> Result<(String, Vec<Package>)> {
                 // A workspace folder.
                 None => (p.name.clone().unwrap_or_else(|| path.clone()), Some(format!("workspace {path}"))),
             };
-            out.push(pkg(name, p.version.unwrap_or_default(), source));
+            out.push(pkg(name, p.version.unwrap_or_default(), source).hashed(p.integrity));
         }
     } else if let Some(deps) = lock.dependencies {
         fn walk(deps: BTreeMap<String, NpmDependency>, out: &mut Vec<Package>) {
             for (name, d) in deps {
-                out.push(pkg(name, d.version.unwrap_or_default(), npm_source(d.resolved.as_deref())));
+                let source = npm_source(d.resolved.as_deref());
+                out.push(pkg(name, d.version.unwrap_or_default(), source).hashed(d.integrity));
                 if let Some(nested) = d.dependencies {
                     walk(nested, out);
                 }
@@ -233,11 +270,22 @@ fn yarn(text: &str) -> Result<(String, Vec<Package>)> {
         return yarn_berry(text);
     }
     let mut out = Vec::new();
-    let mut current: Option<(String, Option<String>, Option<String>)> = None;
-    let flush = |current: &mut Option<(String, Option<String>, Option<String>)>, out: &mut Vec<Package>| {
-        if let Some((name, Some(version), resolved)) = current.take() {
-            let source = npm_source(resolved.as_deref().map(|r| r.split('#').next().unwrap_or(r)));
-            out.push(pkg(name, version, source));
+    #[derive(Default)]
+    struct Block {
+        name: String,
+        version: Option<String>,
+        resolved: Option<String>,
+        integrity: Option<String>,
+    }
+    let mut current: Option<Block> = None;
+    let flush = |current: &mut Option<Block>, out: &mut Vec<Package>| {
+        if let Some(Block { name, version: Some(version), resolved, integrity }) = current.take() {
+            // The part after `#` is the SHA-1 of a tarball, or the commit of a Git source.
+            let (url, hash) = match resolved.as_deref().map(|r| r.split_once('#').unwrap_or((r, ""))) {
+                Some((url, hash)) => (Some(url), hash.to_string()),
+                None => (None, String::new()),
+            };
+            out.push(pkg(name, version, npm_source(url)).hashed([integrity.unwrap_or(hash)]));
         }
     };
     for line in text.lines() {
@@ -248,15 +296,17 @@ fn yarn(text: &str) -> Result<(String, Vec<Package>)> {
             flush(&mut current, &mut out);
             let first = line.trim_end_matches(':').split(", ").next().unwrap_or_default();
             let (name, _) = split_at_version(unquote(first));
-            current = Some((name.to_string(), None, None));
+            current = Some(Block { name: name.to_string(), ..Block::default() });
         } else if let Some(cur) = current.as_mut()
             && line.starts_with("  ")
             && !line.starts_with("   ")
         {
             if let Some(v) = line.trim_start().strip_prefix("version ") {
-                cur.1 = Some(unquote(v).to_string());
+                cur.version = Some(unquote(v).to_string());
             } else if let Some(r) = line.trim_start().strip_prefix("resolved ") {
-                cur.2 = Some(unquote(r).to_string());
+                cur.resolved = Some(unquote(r).to_string());
+            } else if let Some(i) = line.trim_start().strip_prefix("integrity ") {
+                cur.integrity = Some(unquote(i).to_string());
             }
         }
     }
@@ -283,7 +333,7 @@ fn yarn_berry(text: &str) -> Result<(String, Vec<Package>)> {
             Some(("npm", _)) | None => None,
             Some((protocol, rest)) => Some(format!("{protocol}:{}", rest.split("::").next().unwrap_or(rest))),
         };
-        out.push(pkg(name, version, source));
+        out.push(pkg(name, version, source).hashed(entry.get("checksum").and_then(YamlRef::as_str)));
     }
     Ok((format!("yarn.lock (Berry, v{})", version.unwrap_or_else(|| "?".into())), out))
 }
@@ -314,7 +364,8 @@ fn pnpm(data: &[u8]) -> Result<(String, Vec<Package>)> {
             .and_then(YamlRef::as_str)
             .and_then(|s| npm_source(Some(&s)));
         let version = entry.get("version").and_then(YamlRef::as_str).unwrap_or_else(|| version.to_string());
-        out.push(pkg(name, version, source));
+        let hash = resolution.and_then(|r| r.get("integrity").or(r.get("commit"))).and_then(YamlRef::as_str);
+        out.push(pkg(name, version, source).hashed(hash));
     }
     Ok((format!("pnpm-lock.yaml v{version}"), out))
 }
@@ -332,6 +383,7 @@ struct CargoPackage {
     name: String,
     version: String,
     source: Option<String>,
+    checksum: Option<String>,
 }
 
 fn cargo(text: &str) -> Result<Vec<Package>> {
@@ -347,9 +399,16 @@ fn cargo(text: &str) -> Result<Vec<Package>> {
                 Some(s) => Some(s.to_string()),
                 None => Some("path".to_string()),
             };
-            pkg(p.name, p.version, source)
+            pkg(p.name, p.version, source).hashed(p.checksum)
         })
         .collect())
+}
+
+/// A file of a Python package, with its hash.
+#[derive(Deserialize)]
+struct HashedFile {
+    #[serde(default)]
+    hash: String,
 }
 
 #[derive(Deserialize)]
@@ -357,10 +416,26 @@ struct PoetryPackage {
     name: String,
     version: String,
     source: Option<BTreeMap<String, toml::Value>>,
+    #[serde(default)]
+    files: Vec<HashedFile>,
+}
+
+/// Where Poetry before 1.3 lists the files of all packages.
+#[derive(Deserialize)]
+struct PoetryFiles {
+    metadata: Option<PoetryMetadata>,
+}
+
+#[derive(Deserialize)]
+struct PoetryMetadata {
+    #[serde(default)]
+    files: BTreeMap<String, Vec<HashedFile>>,
 }
 
 fn poetry(text: &str) -> Result<Vec<Package>> {
     let lock: TomlLock<PoetryPackage> = toml::from_str(text).map_err(|e| bad(e.message()))?;
+    let old: Option<PoetryFiles> = toml::from_str(text).ok();
+    let mut old = old.and_then(|o| o.metadata).map(|m| m.files).unwrap_or_default();
     Ok(lock
         .package
         .into_iter()
@@ -375,7 +450,8 @@ fn poetry(text: &str) -> Result<Vec<Package>> {
                 }
                 s
             });
-            pkg(p.name, p.version, source)
+            let files = old.remove(&p.name).unwrap_or_default().into_iter().chain(p.files);
+            pkg(p.name, p.version, source).hashed(files.map(|f| f.hash))
         })
         .collect())
 }
@@ -385,6 +461,9 @@ struct UvPackage {
     name: String,
     version: Option<String>,
     source: Option<BTreeMap<String, toml::Value>>,
+    sdist: Option<HashedFile>,
+    #[serde(default)]
+    wheels: Vec<HashedFile>,
 }
 
 fn uv(text: &str) -> Result<Vec<Package>> {
@@ -398,7 +477,8 @@ fn uv(text: &str) -> Result<Vec<Package>> {
                 let value = value.as_str().map_or_else(|| value.to_string(), str::to_string);
                 (!(kind == "registry" && value == "https://pypi.org/simple")).then(|| format!("{kind} {value}"))
             });
-            pkg(p.name, p.version.unwrap_or_default(), source)
+            let files = p.sdist.into_iter().chain(p.wheels);
+            pkg(p.name, p.version.unwrap_or_default(), source).hashed(files.map(|f| f.hash))
         })
         .collect())
 }
@@ -421,6 +501,8 @@ struct PipfileEntry {
     reference: Option<String>,
     path: Option<String>,
     file: Option<String>,
+    #[serde(default)]
+    hashes: Vec<String>,
 }
 
 fn pipenv(data: &[u8]) -> Result<Vec<Package>> {
@@ -439,7 +521,7 @@ fn pipenv(data: &[u8]) -> Result<Vec<Package>> {
                 (_, _, Some(file)) => Some(format!("file {file}")),
                 _ => None,
             };
-            pkg(name, version, source)
+            pkg(name, version, source).hashed(e.hashes)
         })
         .collect())
 }
@@ -457,11 +539,13 @@ struct ComposerPackage {
     name: String,
     version: String,
     source: Option<ComposerSource>,
+    dist: Option<ComposerSource>,
 }
 
 #[derive(Deserialize)]
 struct ComposerSource {
     reference: Option<String>,
+    shasum: Option<String>,
 }
 
 fn composer(data: &[u8]) -> Result<Vec<Package>> {
@@ -471,13 +555,18 @@ fn composer(data: &[u8]) -> Result<Vec<Package>> {
         .into_iter()
         .chain(lock.packages_dev)
         .map(|p| {
-            // A branch (`dev-main`) is pinned by its commit.
-            let commit = p.source.and_then(|s| s.reference).filter(|_| p.version.starts_with("dev-"));
+            // Releases are pinned by their commit as well: a tag can be moved.
+            let places = [p.source, p.dist].into_iter().flatten().collect::<Vec<_>>();
+            let commit = places.iter().find_map(|s| s.reference.clone());
+            let sums = places.into_iter().filter_map(|s| s.shasum);
+            let hashes: Vec<String> = sums.chain(commit.clone()).collect();
+            // A branch (`dev-main`) is shown with its commit.
+            let commit = commit.filter(|_| p.version.starts_with("dev-"));
             let version = match commit {
                 Some(c) => format!("{}#{}", p.version, c.get(..12).unwrap_or(&c)),
                 None => p.version,
             };
-            pkg(p.name, version, None)
+            pkg(p.name, version, None).hashed(hashes)
         })
         .collect())
 }
@@ -513,12 +602,26 @@ fn bundler(text: &str) -> Vec<Package> {
             out.push(pkg(name, version.trim_end_matches(')'), source));
         }
     }
-    out
+    // Bundler 2.6 and later: `  rack (3.2.7) sha256=…`.
+    let mut sums: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for line in text.lines().skip_while(|l| l.trim_end() != "CHECKSUMS").skip(1).take_while(|l| l.starts_with(' ')) {
+        if let Some((name, (version, sum))) =
+            line.trim().split_once(" (").and_then(|(name, rest)| Some((name, rest.split_once(')')?)))
+        {
+            sums.insert((name, version), sum.trim());
+        }
+    }
+    out.into_iter()
+        .map(|p| {
+            let sum = sums.get(&(p.name.as_str(), p.version.as_str())).map(|s| s.to_string());
+            p.hashed(sum)
+        })
+        .collect()
 }
 
 fn go_sum(text: &str) -> Vec<Package> {
-    // module → version → whether the module's code (not only its go.mod) is listed.
-    let mut modules: BTreeMap<(&str, &str), bool> = BTreeMap::new();
+    // module, version → whether the module's code (not only its go.mod) is listed, and the hashes.
+    let mut modules: BTreeMap<(&str, &str), (bool, Vec<String>)> = BTreeMap::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let (Some(module), Some(version)) = (parts.next(), parts.next()) else { continue };
@@ -526,9 +629,16 @@ fn go_sum(text: &str) -> Vec<Package> {
             Some(v) => (v, false),
             None => (version, true),
         };
-        *modules.entry((module, version)).or_default() |= code;
+        let (has_code, hashes) = modules.entry((module, version)).or_default();
+        *has_code |= code;
+        if let Some(hash) = parts.next() {
+            hashes.push(format!("{}{hash}", if code { "" } else { "go.mod " }));
+        }
     }
-    modules.into_iter().map(|((m, v), code)| pkg(m, v, (!code).then(|| "go.mod only".to_string()))).collect()
+    modules
+        .into_iter()
+        .map(|((m, v), (code, hashes))| pkg(m, v, (!code).then(|| "go.mod only".to_string())).hashed(hashes))
+        .collect()
 }
 
 // ---- Conan ----
@@ -595,9 +705,14 @@ mod tests {
         };
     }
 
+    /// The view without the hashes at the ends of its lines.
+    fn unhashed(name: &str, data: &[u8]) -> String {
+        let view = dependencies(name, data).unwrap();
+        view.lines().map(|l| format!("{}\n", l.split("  [").next().unwrap())).collect()
+    }
+
     fn packages(name: &str, data: &[u8]) -> String {
-        let d = dependencies(name, data).unwrap();
-        d.split("=== Packages ===\n").nth(1).unwrap().to_string()
+        unhashed(name, data).split("=== Packages ===\n").nth(1).unwrap().to_string()
     }
 
     const NPM: &str = "@types/node 20.11.0\nansi-styles 4.3.0\nchalk 4.1.2\ncolor-convert 2.0.1\ncolor-name 1.1.4\nhas-flag 4.0.0\nleft-pad 1.3.0\nms 2.1.3\nsupports-color 7.2.0\nundici-types 5.26.5\n";
@@ -611,7 +726,7 @@ mod tests {
         assert_eq!(packages("pnpm-lock.yaml", fixture!("pnpm-v9/pnpm-lock.yaml")), NPM);
         assert_eq!(packages("pnpm-lock.yaml", fixture!("pnpm-v6/pnpm-lock.yaml")), NPM);
         assert_eq!(packages("pnpm-lock.yaml", fixture!("pnpm-v5/pnpm-lock.yaml")), NPM);
-        let berry = dependencies("yarn.lock", fixture!("yarn-berry/yarn.lock")).unwrap();
+        let berry = unhashed("yarn.lock", fixture!("yarn-berry/yarn.lock"));
         assert!(berry.starts_with("Lockfile:          yarn.lock (Berry, v8)\n"), "{berry}");
         assert!(berry.contains("\ndemo 0.0.0-use.local  (workspace:.)\n"), "{berry}");
         for line in NPM.lines() {
@@ -643,25 +758,73 @@ mod tests {
 
     #[test]
     fn other_ecosystems() {
-        let c = dependencies("Cargo.lock", fixture!("cargo/Cargo.lock")).unwrap();
+        let c = unhashed("Cargo.lock", fixture!("cargo/Cargo.lock"));
         assert!(c.contains("\nlocaldep 0.3.0  (path)\n") && c.contains("\nserde 1.0."), "{c}");
         assert!(c.contains("Sources:           path 2, registry "), "{c}");
-        let p = dependencies("poetry.lock", fixture!("poetry/poetry.lock")).unwrap();
+        let p = unhashed("poetry.lock", fixture!("poetry/poetry.lock"));
         assert!(p.contains("\nrequests 2.32.3\n") && p.contains("\nattrs 26.1.0\n"), "{p}");
-        let u = dependencies("uv.lock", fixture!("uv/uv.lock")).unwrap();
+        let u = unhashed("uv.lock", fixture!("uv/uv.lock"));
         assert!(u.contains("\nrequests 2.32.3\n") && u.contains("\ndemo 0.1.0  (virtual .)\n"), "{u}");
-        let pe = dependencies("Pipfile.lock", fixture!("pipenv/Pipfile.lock")).unwrap();
+        let pe = unhashed("Pipfile.lock", fixture!("pipenv/Pipfile.lock"));
         assert!(pe.contains("\nrequests 2.32.3\n") && pe.contains("\npytest "), "{pe}");
-        let co = dependencies("composer.lock", fixture!("composer/composer.lock")).unwrap();
+        let co = unhashed("composer.lock", fixture!("composer/composer.lock"));
         assert!(co.contains("\npsr/log 3.") && co.contains("\nmonolog/monolog 3."), "{co}");
-        let g = dependencies("Gemfile.lock", fixture!("bundler/Gemfile.lock")).unwrap();
+        let g = unhashed("Gemfile.lock", fixture!("bundler/Gemfile.lock"));
         assert!(g.contains("\nnokogiri 1.19.4-x86_64-linux-gnu\n") && g.contains("\nrack 3."), "{g}");
-        let go = dependencies("go.sum", fixture!("go/go.sum")).unwrap();
+        let go = unhashed("go.sum", fixture!("go/go.sum"));
         assert!(go.contains("\ngithub.com/google/uuid v1.6.0\n"), "{go}");
         assert_eq!(
             packages("go.sum", b"a v1 h1:x\na v1/go.mod h1:y\nb v2/go.mod h1:z\n"),
             "a v1\nb v2  (go.mod only)\n"
         );
+    }
+
+    #[test]
+    fn another_hash_for_the_same_version_differs() {
+        let sri = |hash: &str| {
+            format!(
+                r#"{{"lockfileVersion":3,"packages":{{"node_modules/ms":{{"version":"2.1.3","integrity":"{hash}"}}}}}}"#
+            )
+        };
+        let yarn = |tail: &str| format!("# yarn lockfile v1\n\nms@^2:\n  version \"2.1.3\"\n  {tail}\n");
+        let cases: Vec<(&str, String, String)> = vec![
+            ("package-lock.json", sri("sha512-AAAA"), sri("sha512-BBBB")),
+            ("yarn.lock", yarn("integrity sha512-AAAA"), yarn("integrity sha512-BBBB")),
+            (
+                "yarn.lock",
+                yarn("resolved \"https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz#aaaa\""),
+                yarn("resolved \"https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz#bbbb\""),
+            ),
+            ("go.sum", "a v1 h1:x\na v1/go.mod h1:y\n".into(), "a v1 h1:x\na v1/go.mod h1:z\n".into()),
+        ];
+        for (name, a, b) in &cases {
+            assert_eq!(same_packages(name, a.as_bytes(), a.as_bytes()), Some(true), "{name}");
+            assert_eq!(same_packages(name, a.as_bytes(), b.as_bytes()), Some(false), "{name}");
+            let (va, vb) = (dependencies(name, a.as_bytes()).unwrap(), dependencies(name, b.as_bytes()).unwrap());
+            let changed = va.lines().zip(vb.lines()).filter(|(x, y)| x != y).count();
+            assert_eq!(changed, 1, "the view shows it, on the line of the package: {va}{vb}");
+        }
+        // In real lockfiles: one digit of one hash changed.
+        for (name, data, hash) in [
+            ("Cargo.lock", &fixture!("cargo/Cargo.lock")[..], "checksum = \""),
+            ("poetry.lock", fixture!("poetry/poetry.lock"), "sha256:"),
+            ("uv.lock", fixture!("uv/uv.lock"), "sha256:"),
+            ("Pipfile.lock", fixture!("pipenv/Pipfile.lock"), "default\": {\n"),
+            ("composer.lock", fixture!("composer/composer.lock"), "\"reference\": \""),
+            ("Gemfile.lock", fixture!("bundler/Gemfile.lock"), "aarch64-linux-gnu) sha256="),
+            ("pnpm-lock.yaml", fixture!("pnpm-v9/pnpm-lock.yaml"), "integrity: sha512-"),
+            ("yarn.lock", fixture!("yarn-berry/yarn.lock"), "checksum: "),
+            ("go.sum", fixture!("go/go.sum"), "h1:"),
+        ] {
+            let text = std::str::from_utf8(data).unwrap();
+            let mut at = text.find(hash).unwrap_or_else(|| panic!("{name}: {hash}")) + hash.len();
+            if name == "Pipfile.lock" {
+                at += text[at..].find("sha256:").unwrap() + "sha256:".len();
+            }
+            let mut other = data.to_vec();
+            other[at + 1] = if other[at + 1] == b'0' { b'1' } else { b'0' };
+            assert_eq!(same_packages(name, data, &other), Some(false), "{name}");
+        }
     }
 
     #[test]

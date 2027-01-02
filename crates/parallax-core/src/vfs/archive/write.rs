@@ -311,6 +311,24 @@ fn write_tar(data: &ArchiveData, format: ArchiveFormat, edits: &Edits, progress:
         if entry_type.is_pax_global_extensions() || edits.drops(&path.to_string_lossy()) {
             continue;
         }
+        // Extended attributes, sub-second times and large ids are in records of their
+        // own before the entry. The name, target and size are written anew.
+        let mut records = Vec::new();
+        if let Some(extensions) = entry.pax_extensions().map_err(Error::archive)? {
+            for record in extensions {
+                let record = record.map_err(Error::archive)?;
+                if let Ok(key) = record.key()
+                    && !matches!(key, "path" | "linkpath" | "size")
+                    && !key.starts_with("GNU.sparse.")
+                {
+                    records.push((key.to_string(), record.value_bytes().to_vec()));
+                }
+            }
+        }
+        if !records.is_empty() {
+            tar.append_pax_extensions(records.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
+                .map_err(Error::archive)?;
+        }
         let mut header = entry.header().clone();
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             let target = entry.link_name().map_err(Error::archive)?.unwrap_or_default().into_owned();
