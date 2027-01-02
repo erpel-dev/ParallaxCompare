@@ -47,6 +47,15 @@ impl ArchiveFs {
                 self.label()
             )));
         }
+        // One row for an entry that leads out of the archive and one that is really
+        // named so: which of them is meant is not clear.
+        let both = self.index.outside.intersection(&self.index.named_alike);
+        if let Some(path) = both.into_iter().find(|path| edits.names(path)) {
+            return Err(Error::Unsupported(format!(
+                "{path} stands for several entries of {}; it is not changed",
+                self.label()
+            )));
+        }
         progress.expect(edits.puts.len() as u64);
         match &self.backend {
             Backend::Zip { archive, .. } => write_zip(archive, &edits, progress),
@@ -93,6 +102,11 @@ impl Edits {
             }
         }
         edits
+    }
+
+    /// Whether a change is about the row `path` itself, not a folder around it.
+    fn names(&self, path: &str) -> bool {
+        self.replaced.contains(path) || self.removed.iter().any(|r| r == path)
     }
 
     /// Whether the old entry named `name` (as stored) is left out.

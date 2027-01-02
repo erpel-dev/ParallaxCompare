@@ -456,10 +456,23 @@ struct PoetryMetadata {
     hashes: BTreeMap<String, Vec<String>>,
 }
 
-/// The version that a file of a package is of, by its name (`foo-1.0-py3-none-any.whl`,
+/// The version that a file of `package` is of, by its name (`foo-1.0-py3-none-any.whl`,
 /// `foo-1.0.tar.gz`): the longest that fits, as `1.0` fits `foo-1.0.1.tar.gz` too.
-fn version_of_file<'v>(file: &str, versions: &[&'v str]) -> Option<&'v str> {
-    let fits = |v: &&&str| file.contains(&format!("-{v}-")) || file.contains(&format!("-{v}."));
+/// `None` when the name does not tell.
+fn version_of_file<'v>(package: &str, file: &str, versions: &[&'v str]) -> Option<&'v str> {
+    // In file names, `-`, `_` and `.` in the name of the package are exchangeable.
+    let is_mark = |c: char| matches!(c, '-' | '_' | '.');
+    let mut rest = file;
+    for part in package.split(is_mark).filter(|part| !part.is_empty()) {
+        rest = rest.trim_start_matches(is_mark);
+        let (head, tail) = rest.split_at_checked(part.len())?;
+        if !head.eq_ignore_ascii_case(part) {
+            return None;
+        }
+        rest = tail;
+    }
+    let rest = rest.strip_prefix('-')?;
+    let fits = |v: &&&str| rest.strip_prefix(**v).is_some_and(|after| after.starts_with(['-', '.']));
     versions.iter().filter(fits).max_by_key(|v| v.len()).copied()
 }
 
@@ -488,7 +501,7 @@ fn poetry(text: &str) -> Result<Vec<Package>> {
             // The old tables are by name only. Files whose version is not clear count
             // for every version of the package.
             let all: Vec<&str> = versions[&p.name].iter().map(String::as_str).collect();
-            let of_this = |f: &&HashedFile| version_of_file(f.name(), &all).is_none_or(|v| v == p.version);
+            let of_this = |f: &&HashedFile| version_of_file(&p.name, f.name(), &all).is_none_or(|v| v == p.version);
             let files = old_files.get(&p.name).into_iter().flatten().filter(of_this).chain(&p.files);
             let hashes: Vec<String> =
                 files.map(HashedFile::labelled).chain(old_hashes.get(&p.name).into_iter().flatten().cloned()).collect();
@@ -911,6 +924,11 @@ mod tests {
         let old = package("1.0", "") + &package("1.0.1", "") + &format!("[metadata.files]\nfoo = [{one}, {patch}]\n");
         let new = package("1.0", &format!("files = [{one}]")) + &package("1.0.1", &format!("files = [{patch}]"));
         assert_eq!(same_packages("poetry.lock", old.as_bytes(), new.as_bytes()), Some(true));
+        let of = |package: &str, file: &str| version_of_file(package, file, &["2.0", "1.0", "1.0.1"]);
+        assert_eq!(of("foo-1.0", "foo-1.0-2.0.tar.gz"), Some("2.0"), "the package is named like a version");
+        assert_eq!(of("My.Pkg", "my_pkg-1.0.1-py3-none-any.whl"), Some("1.0.1"));
+        assert_eq!(of("foo", "foo-3.0.tar.gz"), None);
+        assert_eq!(of("foo", "other-1.0.tar.gz"), None);
         let swapped = package("1.0", &format!("files = [{patch}]")) + &package("1.0.1", &format!("files = [{one}]"));
         assert_eq!(same_packages("poetry.lock", new.as_bytes(), swapped.as_bytes()), Some(false));
     }

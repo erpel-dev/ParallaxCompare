@@ -188,7 +188,7 @@ fn later_images_differ(left: &[u8], right: &[u8]) -> Option<&'static str> {
 /// Whether a file holds more than one image; one that cannot be read may.
 fn holds_several(data: &[u8], format: ImageFormat) -> bool {
     match format {
-        ImageFormat::Ico => icon_entries(data).len() > 1,
+        ImageFormat::Ico => icon_entries(data).is_none_or(|images| images.len() > 1),
         ImageFormat::Tiff => tiff::decoder::Decoder::new(Cursor::new(data)).map_or(true, |d| d.more_images()),
         _ => animation(data, format).is_some_and(|a| {
             let mut frames = a.frames;
@@ -203,27 +203,25 @@ fn holds_several(data: &[u8], format: ImageFormat) -> bool {
     }
 }
 
-/// The images of an icon file, each with its entry in the directory.
-fn icon_entries(data: &[u8]) -> Vec<(&[u8; 16], &[u8])> {
-    let count = data.get(4..6).map_or(0, |n| u16::from_le_bytes([n[0], n[1]]) as usize);
-    let entries = data.get(6..).unwrap_or_default().as_chunks::<16>().0;
+/// The images of an icon file, each with its entry in the directory; `None` when
+/// the file ends before one of them does.
+fn icon_entries(data: &[u8]) -> Option<Vec<(&[u8; 16], &[u8])>> {
+    let count = data.get(4..6).map(|n| u16::from_le_bytes([n[0], n[1]]) as usize)?;
+    let entries = data.get(6..)?.as_chunks::<16>().0.get(..count)?;
     let number = |e: &[u8; 16], at: usize| u32::from_le_bytes([e[at], e[at + 1], e[at + 2], e[at + 3]]) as usize;
-    entries
-        .iter()
-        .take(count)
-        .map(|e| (e, data.get(number(e, 12)..).and_then(|d| d.get(..number(e, 8))).unwrap_or_default()))
-        .collect()
+    entries.iter().map(|e| Some((e, data.get(number(e, 12)..)?.get(..number(e, 8))?))).collect()
 }
 
 /// Whether two icon files hold the same images, in any order and encoding. One that
-/// cannot be decoded is compared as it is stored.
+/// cannot be decoded is compared as it is stored; a file that is cut is not the same
+/// as another.
 fn same_icons(left: &[u8], right: &[u8]) -> bool {
     use sha2::{Digest, Sha256};
     // Only a hash of each image is kept, and one that several entries share is
     // decoded once: a small file can name thousands of large images.
     let images = |data: &[u8]| {
         let mut known = std::collections::HashMap::new();
-        let mut images: Vec<(u32, u32, [u8; 32])> = icon_entries(data)
+        let mut images: Vec<(u32, u32, [u8; 32])> = icon_entries(data)?
             .into_iter()
             .map(|(entry, image)| {
                 *known.entry(entry).or_insert_with(|| {
@@ -240,9 +238,9 @@ fn same_icons(left: &[u8], right: &[u8]) -> bool {
             })
             .collect();
         images.sort_unstable();
-        images
+        Some(images)
     };
-    images(left) == images(right)
+    images(left).is_some_and(|l| images(right).is_some_and(|r| l == r))
 }
 
 fn are_icons(left: &[u8], right: &[u8]) -> bool {
@@ -532,6 +530,15 @@ mod tests {
         assert_eq!(note(&both, &icon(&[bmp(16, RED), bmp(8, RED)])), None, "another encoding");
         assert!(note(&both, &icon(&[png(16, RED), png(8, BLUE)])).is_some(), "the small one differs");
         assert!(note(&both, &png(16, RED).1).is_some(), "a PNG has one size");
+        // The second image is cut, or is no image, and differs in what is there.
+        for declared in [100u32, 4] {
+            let with = |rest: &[u8; 4]| {
+                let mut file = icon(&[png(16, RED), (8, rest.to_vec())]);
+                file[6 + 16 + 8..][..4].copy_from_slice(&declared.to_le_bytes());
+                file
+            };
+            assert!(note(&with(b"AAAA"), &with(b"BBBB")).is_some(), "{declared}");
+        }
         assert_eq!(note(&icon(&[png(16, RED)]), &png(16, RED).1), None);
     }
 

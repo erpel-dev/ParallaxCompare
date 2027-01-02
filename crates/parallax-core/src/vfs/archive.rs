@@ -75,6 +75,10 @@ struct Index {
     repeated: HashMap<String, u32>,
     /// Entries that are listed but cannot be compared, with the reason.
     refused: HashMap<String, &'static str>,
+    /// Listed paths of entries whose names lead out of the archive, and of ordinary
+    /// entries with a folder `(..)`: in both, a row stands for two entries.
+    outside: HashSet<String>,
+    named_alike: HashSet<String>,
 }
 
 impl Index {
@@ -121,9 +125,20 @@ impl Index {
     /// Lists an entry whose name leads out of the archive (`../x`) as `(..)/x`. It is
     /// never read or written: left out, a difference in it would go unseen.
     fn refuse_name(&mut self, name: &str, size: u64, is_dir: bool) {
-        match is_dir {
-            true => self.ensure_dir(&listed_path(name), None),
-            false => self.refuse(&listed_path(name), size, None, "its name leads out of the archive"),
+        let path = listed_path(name);
+        let why = "its name leads out of the archive";
+        if is_dir {
+            self.ensure_dir(&path, None);
+            self.refused.insert(path.clone(), why);
+        } else {
+            self.refuse(&path, size, None, why);
+        }
+        self.outside.insert(path);
+    }
+
+    fn note_ordinary(&mut self, path: &str) {
+        if path.contains("(..)") {
+            self.named_alike.insert(path.to_string());
         }
     }
 
@@ -486,6 +501,7 @@ fn open_zip(data: ArchiveData, index: &mut Index) -> Result<Backend> {
         if path.is_empty() {
             continue;
         }
+        index.note_ordinary(&path);
         let mtime = file.last_modified().map(|dt| {
             civil_to_unix(dt.year() as i64, dt.month() as i64, dt.day() as i64)
                 + dt.hour() as i64 * 3600
@@ -549,6 +565,7 @@ fn open_7z(data: ArchiveData, index: &mut Index, label: &str) -> Result<Backend>
         if path.is_empty() || file.is_anti_item {
             continue;
         }
+        index.note_ordinary(&path);
         let mtime = file.has_last_modified_date.then(|| {
             let time: std::time::SystemTime = file.last_modified_date.into();
             unix_secs(time)
@@ -630,6 +647,7 @@ fn open_tar(data: ArchiveData, format: ArchiveFormat, index: &mut Index) -> Resu
         if path.is_empty() {
             continue;
         }
+        index.note_ordinary(&path);
         let mtime = entry.header().mtime().ok().map(|t| t as i64);
         let mode = entry.header().mode().ok().map(|m| m & 0o7777);
         let kind = entry.header().entry_type();
@@ -1064,6 +1082,7 @@ impl Vfs for ArchiveFs {
 
     fn list(&self, dir: &str) -> Result<Vec<Entry>> {
         check_rel(dir)?;
+        self.readable(dir)?;
         self.index.dirs.get(dir).cloned().ok_or_else(|| Error::NotFound(join(&self.label, dir)))
     }
 

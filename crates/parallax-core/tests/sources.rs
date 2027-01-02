@@ -2540,12 +2540,36 @@ fn archive_entries_that_cannot_be_compared_are_errors() {
     assert_eq!(status_of(&list, "ok"), Status::Same);
     assert_eq!(status_of(&list, "(..)/up"), Status::Error);
     assert_eq!(status_of(&list, "dev/null"), Status::Error);
-    assert_eq!(status_of(&list, "(..)/dir"), Status::LeftOnly);
+    assert_eq!(status_of(&list, "(..)/dir"), Status::Error);
     let zip = dir.path().join("a.zip");
     fs::write(&zip, zip_bytes(&[("ok", "1"), ("../up", "1")])).unwrap();
     let source = SourceSpec::parse(&zip.display().to_string()).open(SourceOptions::default()).unwrap();
     assert!(source.vfs.read(&source.path("(..)/up")).is_err());
-    // Such a row can be deleted, like an entry that really has that name.
+    // An unsafe folder is an error too, also against one that really has that name.
+    let folder = |name: &str| {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        zip.add_directory(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.finish().unwrap();
+        let path = dir.path().join(format!("{}.zip", name.len()));
+        fs::write(&path, buf.into_inner()).unwrap();
+        path.display().to_string()
+    };
+    let list = statuses(&folder("../evil"), &folder("(..)/evil"), &CompareOptions::default());
+    assert_eq!(status_of(&list, "(..)/evil"), Status::Error);
+    // One row for two entries: neither is deleted or replaced.
+    let both = dir.path().join("both.zip");
+    fs::write(&both, zip_bytes(&[("../x", "1"), ("(..)/x", "2"), ("ok", "1")])).unwrap();
+    let before = fs::read(&both).unwrap();
+    let other = dir.path().join("other");
+    write(&other, &[("(..)/x", "3")]);
+    let spec = |p: &Path| SourceSpec::parse(&p.display().to_string());
+    let (l, r) = open_pair(&spec(&other), &spec(&both), SourceOptions::default(), false).unwrap();
+    assert!(r.vfs.read(&r.path("(..)/x")).is_err());
+    assert!(delete(&r, "(..)/x").unwrap_err().to_string().contains("several entries"));
+    assert!(copy(&l, &r, "(..)/x").is_err());
+    assert_eq!(fs::read(&both).unwrap(), before);
+    // Otherwise such a row can be deleted, like an entry that really has that name.
     delete(&source, "(..)/up").unwrap();
     let mut names: Vec<String> = zip::ZipArchive::new(fs::File::open(&zip).unwrap())
         .unwrap()

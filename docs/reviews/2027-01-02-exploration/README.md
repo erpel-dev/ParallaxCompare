@@ -57,7 +57,7 @@ All but 13 and 18, with tests:
 - **9** Such paths are resolved before the repository is opened.
 - **10** Indentation stops growing at 64 levels.
 - **11** `build/` and `./build` mean `build`; `/build` is the one at the top.
-- **12** These entries are listed, and an error when compared; they can be deleted. A name with `\` is not copied into an archive, where it would stand for another path.
+- **12** These entries are listed, and an error when compared; they can be deleted, unless another entry is really named like the row. A name with `\` is not copied into an archive, where it would stand for another path.
 - **14** XML names are recognised without loading the syntax definitions.
 - **15** The tests no longer depend on the system's language.
 - **16** A large context shows the whole file, and a rewritten tar keeps the attributes, also those for all entries (`git archive` writes the commit there).
